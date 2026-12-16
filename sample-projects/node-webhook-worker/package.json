@@ -1,0 +1,12 @@
+{
+  "name": "node-webhook-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node --check index.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

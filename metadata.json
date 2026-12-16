@@ -1,0 +1,8 @@
+{
+  "name": "DeployMind AI",
+  "description": "Autonomous Software Reliability & Self-Healing DevOps Agent for detecting, diagnosing, repairing, verifying, and monitoring full-stack deployments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

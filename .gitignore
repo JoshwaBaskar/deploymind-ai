@@ -1,0 +1,22 @@
+node_modules/
+build/
+dist/
+coverage/
+data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Python generated files
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env*
+!.env.example
+
+node-test-results.txt
