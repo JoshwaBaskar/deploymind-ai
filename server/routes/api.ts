@@ -41,6 +41,7 @@ import {
   accessibleProjectsClause,
   assertProjectAccess,
   type AuthenticatedRequest,
+  createCsrfToken,
   createSessionForUser,
   hashPassword,
   recordAuditLog,
@@ -57,6 +58,18 @@ import {
   validateSafeMonitorUrl,
 } from '../security/guardrails.ts';
 import { registerPlatformRoutes } from './platformRoutes.ts';
+
+
+const SESSION_COOKIE_NAME = 'deploymind_session';
+
+const SESSION_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: process.env.NODE_ENV === 'production',
+  sameSite: process.env.NODE_ENV === 'production' ? 'none' as const : 'lax' as const,
+  path: '/',
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+};
+
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -131,58 +144,101 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  router.post('/auth/register', async (req: Request, res: Response) => {
-    try {
-      const regLimit = Number(process.env.DEPLOYMIND_REG_RATE_LIMIT || 40);
-      if (isAuthRateLimited(`reg:${req.ip || 'unknown'}`, regLimit)) {
-        res.setHeader('Retry-After', '60');
-        res.status(429).json({ error: 'Too many registration requests. Please try again shortly.' });
-        return;
-      }
+ router.post('/auth/register', async (req: Request, res: Response) => {
+  try {
+    const regLimit = Number(process.env.DEPLOYMIND_REG_RATE_LIMIT || 40);
 
-      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
-      const name = typeof body.name === 'string' ? body.name.trim() : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-      const provisionSamples = typeof body.provisionSamples === 'boolean' ? body.provisionSamples : true;
-
-      const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-      if (!emailValid || !name || password.length < 8 || password.length > 256) {
-        res.status(400).json({ error: 'Valid email address, name, and password (8-256 chars) are required' });
-        return;
-      }
-
-      const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-      if (existing) {
-        res.status(409).json({ error: 'An account with this email already exists' });
-        return;
-      }
-
-      const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
-      const role = countRow.cnt === 0 ? 'admin' : 'engineer';
-      const passwordHash = hashPassword(password);
-
-      const inserted = db
-        .prepare('INSERT INTO users (email, name, password_hash, role) VALUES (?, ?, ?, ?)')
-        .run(email, name, passwordHash, role);
-      const userId = Number(inserted.lastInsertRowid);
-
-      const { token, expiresAt } = createSessionForUser(userId);
-      recordAuditLog(userId, 'auth.register', 'user', userId, { email, role }, req.ip);
-
-      if (provisionSamples) {
-        await provisionSampleProjectsForUser(userId);
-      }
-
-      const user = db
-        .prepare('SELECT id, email, name, role, avatar_url, created_at FROM users WHERE id = ?')
-        .get(userId);
-
-      res.status(201).json({ token, expiresAt, user });
-    } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Registration failed' });
+    if (isAuthRateLimited(`reg:${req.ip || 'unknown'}`, regLimit)) {
+      res.setHeader('Retry-After', '60');
+      res.status(429).json({
+        error: 'Too many registration requests. Please try again shortly.',
+      });
+      return;
     }
-  });
+
+    const body = (req.body && typeof req.body === 'object'
+      ? req.body
+      : {}) as Record<string, unknown>;
+
+    const email = typeof body.email === 'string'
+      ? body.email.trim().toLowerCase()
+      : '';
+
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    const provisionSamples =
+      typeof body.provisionSamples === 'boolean'
+        ? body.provisionSamples
+        : true;
+
+    const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+    if (!emailValid || !name || password.length < 8 || password.length > 256) {
+      res.status(400).json({
+        error: 'Valid email address, name, and password (8-256 chars) are required',
+      });
+      return;
+    }
+
+    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+
+    if (existing) {
+      res.status(409).json({
+        error: 'An account with this email already exists',
+      });
+      return;
+    }
+
+    const countRow = db.prepare(
+      'SELECT COUNT(*) AS cnt FROM users'
+    ).get() as { cnt: number };
+
+    const role = countRow.cnt === 0 ? 'admin' : 'engineer';
+    const passwordHash = hashPassword(password);
+
+    const inserted = db
+      .prepare(
+        'INSERT INTO users (email, name, password_hash, role) VALUES (?, ?, ?, ?)'
+      )
+      .run(email, name, passwordHash, role);
+
+    const userId = Number(inserted.lastInsertRowid);
+
+    const { token, expiresAt } = createSessionForUser(userId);
+
+    res.cookie(
+      SESSION_COOKIE_NAME,
+      token,
+      SESSION_COOKIE_OPTIONS
+    );
+
+    recordAuditLog(
+      userId,
+      'auth.register',
+      'user',
+      userId,
+      { email, role },
+      req.ip
+    );
+
+    if (provisionSamples) {
+      await provisionSampleProjectsForUser(userId);
+    }
+
+    const user = db
+      .prepare(
+        'SELECT id, email, name, role, avatar_url, created_at FROM users WHERE id = ?'
+      )
+      .get(userId);
+
+    res.status(201).json({ token, expiresAt, user });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Registration failed',
+    });
+  }
+});
 
   router.post('/auth/login', (req: Request, res: Response) => {
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -220,6 +276,7 @@ export function createApiRouter(): express.Router {
     }
 
     const { token, expiresAt } = createSessionForUser(userRow.id);
+    res.cookie(SESSION_COOKIE_NAME, token, SESSION_COOKIE_OPTIONS);
     recordAuditLog(userRow.id, 'auth.login', 'user', userRow.id, { email: normEmail }, req.ip);
 
     res.json({
@@ -236,16 +293,58 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  router.post('/auth/logout', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.sessionTokenHash) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.sessionTokenHash);
-    }
-    res.json({ ok: true });
-  });
+  
+  router.post(
+    '/auth/logout',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (req.sessionTokenHash) {
+        db.prepare(
+          'DELETE FROM sessions WHERE token_hash = ?'
+        ).run(req.sessionTokenHash);
+      }
 
-  router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    res.json({ user: req.user });
-  });
+      res.clearCookie(SESSION_COOKIE_NAME, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite:
+          process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+        path: '/',
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
+  router.get(
+    '/auth/me',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ user: req.user });
+    }
+  );
+
+  router.get(
+    '/auth/csrf',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const sessionToken = req.cookies?.[SESSION_COOKIE_NAME];
+
+      if (!sessionToken) {
+        res.status(401).json({
+          error: 'Cookie session required',
+        });
+        return;
+      }
+
+      const csrfToken = createCsrfToken(sessionToken);
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ csrfToken });
+    }
+  );
+
 
   // ============================================================================
   // Global Search, Notifications, Overview & Settings
