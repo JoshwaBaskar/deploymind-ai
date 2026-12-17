@@ -100,36 +100,55 @@ export function GitHubConnectionsPage() {
     loadAll(false);
   }, [loadAll]);
 
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (!popupRef.current || event.source !== popupRef.current) return;
+  
+useEffect(() => {
+  const handleMessage = (event: MessageEvent) => {
+    // Only accept messages from the deployed Render backend.
+    if (event.origin !== 'https://deploymind-ai.onrender.com') {
+      return;
+    }
 
-      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPolling();
-        popupRef.current = null;
-        setConnectingMode(null);
-        setError('');
-        pushToast({
-          title: 'GitHub connected',
-          message: 'Authorization verified and repositories synchronized.',
-          variant: 'success',
-        });
-        loadAll(true);
-      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-        stopPolling();
-        popupRef.current = null;
-        setConnectingMode(null);
-        setError(event.data.error || 'GitHub authorization failed.');
-      }
-    };
+    // Only accept messages from the popup opened by this page.
+    if (!popupRef.current || event.source !== popupRef.current) {
+      return;
+    }
 
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
+    // Validate the message provider.
+    if (event.data?.provider !== 'github') {
+      return;
+    }
+
+    if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
       stopPolling();
-    };
-  }, [loadAll, pushToast, stopPolling]);
+      popupRef.current = null;
+      setConnectingMode(null);
+      setError('');
+
+      pushToast({
+        title: 'GitHub connected',
+        message: 'Authorization verified and repositories synchronized.',
+        variant: 'success',
+      });
+
+      loadAll(true);
+    } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+      stopPolling();
+      popupRef.current = null;
+      setConnectingMode(null);
+      setError(
+        event.data.error || 'GitHub authorization failed.'
+      );
+    }
+  };
+
+  window.addEventListener('message', handleMessage);
+
+  return () => {
+    window.removeEventListener('message', handleMessage);
+    stopPolling();
+  };
+}, [loadAll, pushToast, stopPolling]);
+
 
   const startGitHubFlow = async (mode: 'oauth' | 'install') => {
     setError('');
