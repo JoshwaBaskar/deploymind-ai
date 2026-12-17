@@ -20,6 +20,41 @@ export async function createServer() {
   }
 
   const app = express();
+
+  const allowedOrigins = [
+    process.env.FRONTEND_URL,
+    'http://localhost:3000',
+    'http://localhost:5173',
+  ].filter((origin): origin is string => Boolean(origin));
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+
+    if (origin && allowedOrigins.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+      );
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization'
+      );
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (!origin || !allowedOrigins.includes(origin)) {
+        res.sendStatus(403);
+        return;
+      }
+      res.sendStatus(204);
+      return;
+    }
+
+    next();
+  });
+
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
