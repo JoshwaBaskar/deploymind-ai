@@ -197,7 +197,7 @@ export function DependenciesPage() {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1d2940]">
                 {paged.map((dep) => (
-                  <tr key={dep.id} className="hover:bg-slate-50 dark:hover:bg-white/10/50">
+                  <tr key={dep.id} className="hover:bg-slate-50 dark:hover:bg-white/5">
                     <td className="py-3 px-4 whitespace-nowrap">
                       {dep.risk_level === 'None' ? (
                         <span className="text-emerald-600 dark:text-emerald-400 font-medium">Clean</span>

@@ -58,8 +58,10 @@ export function RepositoryDetailPage() {
   }, [id]);
 
   useEffect(() => {
+    setSelectedBranch('');
+    setData(null);
     loadRepo();
-  }, [loadRepo]);
+  }, [id, loadRepo]);
 
   const handleAnalyzeBranch = async () => {
     if (!id) return;

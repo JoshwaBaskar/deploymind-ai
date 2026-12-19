@@ -7,11 +7,16 @@ from urllib.parse import urlparse
 
 SECRET_PATTERNS = [
     (re.compile(r"ghp_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_TOKEN]"),
+    (re.compile(r"gho_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_OAUTH]"),
+    (re.compile(r"ghs_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_APP_TOKEN]"),
+    (re.compile(r"ghu_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_USER_TOKEN]"),
+    (re.compile(r"ghr_[A-Za-z0-9]{20,}"), "[REDACTED_GITHUB_REFRESH_TOKEN]"),
     (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED_GITHUB_PAT]"),
     (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED_GOOGLE_API_KEY]"),
     (re.compile(r"sk-[A-Za-z0-9_-]{20,}"), "[REDACTED_API_KEY]"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE), "Bearer [REDACTED_TOKEN]"),
+    (re.compile(r"-----BEGIN [A-Z ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+ PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY_BLOCK]"),
 ]
 
 
@@ -25,6 +30,8 @@ def redact_secrets(text: str) -> str:
 
 
 def resolve_safe_path(base_dir: str | Path, relative_target: str) -> Path:
+    if "\x00" in relative_target:
+        raise ValueError("Path traversal blocked: null byte in target path")
     base = Path(base_dir).resolve()
     cleaned = relative_target.lstrip("/\\")
     candidate = (base / cleaned).resolve()

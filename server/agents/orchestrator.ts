@@ -12,7 +12,6 @@ import { analyzeDeploymentTargets } from '../deployment/adapters.ts';
 import {
   commitRepairToBranch,
   createUnifiedDiff,
-  ensureGitRepoAndBranch,
   runIsolatedVerification,
 } from '../execution/sandbox.ts';
 import { hasProjectAccess, recordAuditLog } from '../security/auth.ts';
@@ -461,7 +460,11 @@ export async function runProjectAnalysisPipeline(projectId: number, userId: numb
     const insertedIssueIds: number[] = [];
     for (const finding of report.findings) {
       const certainty =
-        finding.category === 'syntax_error' || finding.ruleId.includes('secret') || finding.ruleId.includes('shell')
+        finding.category === 'syntax_error' ||
+        finding.category === 'type_error' ||
+        finding.ruleId.includes('secret') ||
+        finding.ruleId.includes('shell') ||
+        finding.ruleId.startsWith('ts-compiler-')
           ? 'confirmed'
           : 'potential';
       const res = insertIssue.run(
@@ -553,7 +556,7 @@ export async function runProjectAnalysisPipeline(projectId: number, userId: numb
     );
 
     // Stage 6: AI Code Review Agent
-    updateTaskProgress(taskId, 'Repair Generated', 68);
+    updateTaskProgress(taskId, 'Code Review Completed', 68);
     const tRev = Date.now();
     const reviewRes = await runCodeReviewAgent(project.workspace_path, llmConfig);
     db.prepare(`DELETE FROM code_reviews WHERE project_id = ? AND status = 'open'`).run(projectId);
@@ -588,7 +591,7 @@ export async function runProjectAnalysisPipeline(projectId: number, userId: numb
     );
 
     // Stage 7: Dependency Intelligence & Architecture Intelligence Agents
-    updateTaskProgress(taskId, 'Tests Executed', 80);
+    updateTaskProgress(taskId, 'Architecture & Dependencies Mapped', 80);
     const tDep = Date.now();
     const depReport = analyzeDependencyIntelligence(project.workspace_path, report.dependencies);
     db.prepare('DELETE FROM dependency_analyses WHERE project_id = ?').run(projectId);
@@ -663,7 +666,7 @@ export async function runProjectAnalysisPipeline(projectId: number, userId: numb
     );
 
     // Stage 8: Test Generation Candidates, Release Risk Assessment & Overview Doc
-    updateTaskProgress(taskId, 'Verification Completed', 92);
+    updateTaskProgress(taskId, 'Release Risk Assessed', 92);
     const tTest = Date.now();
     const existingGenCount = (
       db.prepare('SELECT COUNT(*) AS cnt FROM generated_tests WHERE project_id = ?').get(projectId) as { cnt: number }
@@ -881,10 +884,29 @@ export async function generateRepairProposalForIssue(issueId: number, userId: nu
 
   const branchName = `deploymind/fix-${issue.id}-${Date.now().toString().slice(-5)}`;
   const targetFile = issue.file_path || 'REMEDIATION_NOTES.md';
-  const proposedContent =
-    diag.proposedCode ??
-    `${originalContent ? originalContent + '\n' : ''}# DeployMind Remediation Guidance (${issue.issue_code})\n# ${diag.suggestedSolution}\n`;
-  const diffText = createUnifiedDiff(targetFile, originalContent, proposedContent);
+  const hasAutomatedPatch = diag.proposedCode !== null && diag.proposedCode !== originalContent;
+  // Never corrupt source files (.ts, .js, .json, etc.) by appending `#` comments when no real patch exists.
+  const guidanceFile = hasAutomatedPatch ? targetFile : `DEPLOYMIND_REMEDIATION_${issue.id}.md`;
+  const guidanceOriginal = hasAutomatedPatch ? originalContent : '';
+  const proposedContent = hasAutomatedPatch
+    ? diag.proposedCode!
+    : [
+        `# DeployMind Remediation Guidance (${issue.issue_code})`,
+        '',
+        `- **Target File**: \`${targetFile}\``,
+        `- **Issue**: ${issue.title}`,
+        `- **Severity**: ${issue.severity}`,
+        '',
+        '## Root Cause',
+        diag.rootCause,
+        '',
+        '## Suggested Fix',
+        diag.suggestedSolution,
+        '',
+        '> Automated code patch was not generated safely for this issue. Apply the recommended change manually or via AI review.',
+        '',
+      ].join('\n');
+  const diffText = createUnifiedDiff(guidanceFile, guidanceOriginal, proposedContent);
 
   const repairInsert = db
     .prepare(
@@ -907,7 +929,7 @@ export async function generateRepairProposalForIssue(issueId: number, userId: nu
   db.prepare(
     `INSERT INTO repair_files (repair_id, file_path, original_content, proposed_content, diff_text, change_reason)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(repairId, targetFile, originalContent, proposedContent, diffText, diag.changeReason);
+  ).run(repairId, guidanceFile, guidanceOriginal, proposedContent, diffText, diag.changeReason);
 
   db.prepare(`UPDATE detected_issues SET repair_status = 'proposed', updated_at = datetime('now') WHERE id = ?`).run(
     issue.id
@@ -936,12 +958,13 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
   repairId: number;
   branchName: string;
   commitSha: string | null;
+  status: string;
   allPassed: boolean;
   verificationResults: Array<Record<string, unknown>>;
 }> {
   const repair = db
     .prepare(
-      `SELECT r.*, p.workspace_path, p.name AS project_name
+      `SELECT r.*, p.workspace_path, p.name AS project_name, p.default_branch
        FROM repair_suggestions r
        JOIN projects p ON p.id = r.project_id
        WHERE r.id = ?`
@@ -955,6 +978,7 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
         summary: string;
         workspace_path: string;
         project_name: string;
+        default_branch: string;
       }
     | undefined;
 
@@ -982,13 +1006,20 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
   const beforeReport = await analyzeProjectWorkspace(repair.workspace_path);
   const issuesBefore = beforeReport.findings.length;
 
-  await ensureGitRepoAndBranch(repair.workspace_path, repair.branch_name);
   const commitRes = await commitRepairToBranch(
     repair.workspace_path,
     repair.branch_name,
     files.map((f) => ({ filePath: f.file_path, proposedContent: f.proposed_content })),
-    `[DeployMind] ${repair.summary}`
+    `[DeployMind] ${repair.summary}`,
+    repair.default_branch || 'main'
   );
+
+  if (commitRes.error || !commitRes.commitSha) {
+    const errMsg = commitRes.error || 'Failed to isolate repair commit on a branch';
+    logExecution(taskId, 'Verification Agent', 'Failed', 'failed', errMsg, {}, 0);
+    updateTaskProgress(taskId, 'Failed', 100, 'failed', errMsg);
+    throw new Error(errMsg);
+  }
 
   // Run Verification Agent allowlisted checks
   const verifications = await runIsolatedVerification(
@@ -998,7 +1029,8 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
   const afterReport = await analyzeProjectWorkspace(repair.workspace_path);
   const issuesAfter = afterReport.findings.length;
 
-  const commandsPassed = verifications.every((v) => v.passed);
+  const anySkipped = verifications.some((v) => !v.executed);
+  const commandsPassed = verifications.every((v) => v.executed && v.passed);
   const noRegression = issuesAfter <= issuesBefore;
   const allPassed = commandsPassed && noRegression;
 
@@ -1010,18 +1042,23 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
   );
 
   for (const v of verifications) {
+    const note = !v.executed
+      ? 'Not executed: isolated runtime verification was unavailable or skipped.'
+      : noRegression
+      ? 'Issue count did not regress.'
+      : 'Rejected: new issues introduced after patch.';
     insertVerif.run(
       repairId,
       repair.project_id,
       v.command,
       v.exitCode,
-      v.passed ? 1 : 0,
+      v.executed && v.passed ? 1 : 0,
       v.stdout,
       v.stderr,
       v.durationMs,
       issuesBefore,
       issuesAfter,
-      noRegression ? 'Issue count did not regress.' : 'Rejected: new issues introduced after patch.'
+      note
     );
   }
 
@@ -1032,12 +1069,17 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
     allPassed ? 'completed' : 'failed',
     allPassed
       ? `Verification passed on branch ${repair.branch_name} (issues: ${issuesBefore} -> ${issuesAfter})`
+      : anySkipped
+      ? `Verification incomplete (untrusted script execution disabled or no suite ran; issues: ${issuesBefore} -> ${issuesAfter})`
       : `Verification failed or introduced regression (issues: ${issuesBefore} -> ${issuesAfter})`,
-    { commitSha: commitRes.commitSha, issuesBefore, issuesAfter },
+    { commitSha: commitRes.commitSha, issuesBefore, issuesAfter, anySkipped },
     verifications.reduce((acc, v) => acc + v.durationMs, 0)
   );
 
-  const newStatus = allPassed ? 'verified' : 'rejected';
+  const newStatus = allPassed ? 'verified' : anySkipped && noRegression ? 'unverified' : 'rejected';
+  const issueRepairStatus = allPassed ? 'repaired' : anySkipped && noRegression ? 'proposed' : 'open';
+  const issueVerifStatus = allPassed ? 'passed' : anySkipped && noRegression ? 'skipped' : 'failed';
+
   db.prepare(
     `UPDATE repair_suggestions
      SET status = ?, commit_sha = ?, approved_by = ?, approved_at = datetime('now'), updated_at = datetime('now')
@@ -1048,79 +1090,65 @@ export async function approveAndVerifyRepair(repairId: number, userId: number): 
     `UPDATE detected_issues
      SET repair_status = ?, verification_status = ?, updated_at = datetime('now')
      WHERE id = ?`
-  ).run(allPassed ? 'repaired' : 'open', allPassed ? 'passed' : 'failed', repair.issue_id);
+  ).run(issueRepairStatus, issueVerifStatus, repair.issue_id);
 
   // If patch failed verification or caused a regression, roll back git branch and file contents cleanly
-  
-if (!allPassed) {
-  const projRow = db
-    .prepare('SELECT default_branch FROM projects WHERE id = ?')
-    .get(repair.project_id) as { default_branch?: string } | undefined;
+  if (newStatus === 'rejected') {
+    const baseBranch = commitRes.baseBranch || repair.default_branch || 'main';
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const execFileAsync = promisify(execFile);
+    const gitEnv = {
+      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+      GIT_AUTHOR_NAME: 'DeployMind Agent',
+      GIT_AUTHOR_EMAIL: 'agent@deploymind.local',
+      GIT_COMMITTER_NAME: 'DeployMind Agent',
+      GIT_COMMITTER_EMAIL: 'agent@deploymind.local',
+    };
 
-  const baseBranch = projRow?.default_branch || 'main';
+    const gitDir = path.join(repair.workspace_path, '.git');
 
-  const { execFile } = await import('node:child_process');
-  const { promisify } = await import('node:util');
-  const execFileAsync = promisify(execFile);
+    if (fs.existsSync(gitDir)) {
+      try {
+        await execFileAsync('git', ['checkout', '-f', baseBranch], {
+          cwd: repair.workspace_path,
+          env: gitEnv,
+        });
+        await execFileAsync('git', ['reset', '--hard', baseBranch], {
+          cwd: repair.workspace_path,
+          env: gitEnv,
+        });
+      } catch (error) {
+        console.error('Git rollback failed:', error);
+        throw new Error('Repair rollback failed; workspace requires recovery.');
+      }
+    }
 
-  const gitDir = path.join(repair.workspace_path, '.git');
+    for (const f of files) {
+      const abs = resolveSafePath(repair.workspace_path, f.file_path);
+      if (f.original_content === null || f.original_content === undefined) {
+        if (fs.existsSync(abs)) {
+          fs.unlinkSync(abs);
+        }
+      } else if (!fs.existsSync(gitDir)) {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, f.original_content, 'utf8');
+      }
+    }
 
-  if (fs.existsSync(gitDir)) {
-    try {
-      // Return to the original branch.
-      await execFileAsync(
+    // Confirm tracked working tree is clean (ignoring untracked cache dirs like __pycache__).
+    if (fs.existsSync(gitDir)) {
+      const { stdout } = await execFileAsync(
         'git',
-        ['checkout', '-f', baseBranch],
-        { cwd: repair.workspace_path }
+        ['status', '--porcelain', '--untracked-files=no'],
+        { cwd: repair.workspace_path, env: gitEnv }
       );
 
-      // Remove tracked changes left by the failed repair.
-      await execFileAsync(
-        'git',
-        ['reset', '--hard', baseBranch],
-        { cwd: repair.workspace_path }
-      );
-    } catch (error) {
-      console.error('Git rollback failed:', error);
-      throw new Error('Repair rollback failed; workspace requires recovery.');
+      if (stdout.trim()) {
+        throw new Error(`Rollback incomplete; remaining Git changes: ${stdout.trim()}`);
+      }
     }
   }
-
-  // Restore the original contents as an additional safeguard.
-
-
-  // Restore the original contents as an additional safeguard.
-// Git reset already restores tracked files.
-// Only remove newly created files; restore contents directly
-// only when the workspace is not a Git repository.
-for (const f of files) {
-  const abs = resolveSafePath(repair.workspace_path, f.file_path);
-
-  if (f.original_content === null || f.original_content === undefined) {
-    if (fs.existsSync(abs)) {
-      fs.unlinkSync(abs);
-    }
-  } else if (!fs.existsSync(gitDir)) {
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, f.original_content, 'utf8');
-  }
-}
-
-  // Confirm that the tracked working tree is clean.
-  if (fs.existsSync(gitDir)) {
-    const { stdout } = await execFileAsync(
-      'git',
-      ['status', '--porcelain'],
-      { cwd: repair.workspace_path }
-    );
-
-    if (stdout.trim()) {
-      throw new Error(
-        `Rollback incomplete; remaining Git changes: ${stdout.trim()}`
-      );
-    }
-  }
-}
 
   updateTaskProgress(
     taskId,
@@ -1145,6 +1173,7 @@ for (const f of files) {
     repairId,
     branchName: repair.branch_name,
     commitSha: commitRes.commitSha,
+    status: newStatus,
     allPassed,
     verificationResults: savedVerifs,
   };

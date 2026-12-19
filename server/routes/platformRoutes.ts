@@ -375,7 +375,7 @@ export function registerPlatformRoutes(router: Router): void {
         testCode: testRow.test_code,
       });
 
-      const status = execRes.passed ? 'passed' : 'failed';
+      const status = !execRes.executed ? 'generated' : execRes.passed ? 'passed' : 'failed';
       db.prepare(
         `UPDATE generated_tests
          SET status = ?, execution_output = ?, duration_ms = ?, updated_at = datetime('now')
@@ -384,6 +384,7 @@ export function registerPlatformRoutes(router: Router): void {
 
       recordAuditLog(userId, 'tests.run', 'generated_test', testId, {
         passed: execRes.passed,
+        executed: execRes.executed,
         durationMs: execRes.durationMs,
       }, req.ip);
 

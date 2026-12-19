@@ -14,6 +14,7 @@ fs.mkdirSync(workspaceRoot, { recursive: true });
 export const db = new DatabaseSync(dbPath);
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA busy_timeout = 5000;');
 
 export function initializeDatabase(): void {
   db.exec(`
@@ -467,8 +468,20 @@ export function initializeDatabase(): void {
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS oauth_states (
+      state TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL DEFAULT 'oauth',
+      nonce_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
     CREATE INDEX IF NOT EXISTS idx_projects_org ON projects(organization_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_oauth_states_expires ON oauth_states(expires_at);
     CREATE INDEX IF NOT EXISTS idx_team_org_user ON team_memberships(organization_id, user_id);
     CREATE INDEX IF NOT EXISTS idx_repo_perm_proj_user ON repository_permissions(project_id, user_id);
     CREATE INDEX IF NOT EXISTS idx_gh_install_user ON github_installations(user_id);
@@ -477,35 +490,41 @@ export function initializeDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_gh_repos_inst ON github_repositories(installation_id);
     CREATE INDEX IF NOT EXISTS idx_webhook_delivery ON webhook_deliveries(delivery_id);
     CREATE INDEX IF NOT EXISTS idx_issues_project ON detected_issues(project_id);
+    CREATE INDEX IF NOT EXISTS idx_issues_task ON detected_issues(task_id);
+    CREATE INDEX IF NOT EXISTS idx_issues_status ON detected_issues(repair_status);
     CREATE INDEX IF NOT EXISTS idx_reviews_project ON code_reviews(project_id);
     CREATE INDEX IF NOT EXISTS idx_tests_project ON generated_tests(project_id);
     CREATE INDEX IF NOT EXISTS idx_deps_project ON dependency_analyses(project_id);
     CREATE INDEX IF NOT EXISTS idx_release_project ON release_assessments(project_id);
     CREATE INDEX IF NOT EXISTS idx_repairs_project ON repair_suggestions(project_id);
+    CREATE INDEX IF NOT EXISTS idx_repairs_issue ON repair_suggestions(issue_id);
+    CREATE INDEX IF NOT EXISTS idx_verif_repair ON verification_results(repair_id);
+    CREATE INDEX IF NOT EXISTS idx_verif_project ON verification_results(project_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_project ON agent_tasks(project_id);
     CREATE INDEX IF NOT EXISTS idx_exec_task ON agent_executions(task_id);
+    CREATE INDEX IF NOT EXISTS idx_monitoring_ep_user ON monitoring_endpoints(user_id);
     CREATE INDEX IF NOT EXISTS idx_monitor_results_ep ON monitoring_results(endpoint_id);
     CREATE INDEX IF NOT EXISTS idx_incidents_user ON incidents(user_id);
     CREATE INDEX IF NOT EXISTS idx_incidents_project ON incidents(project_id);
     CREATE INDEX IF NOT EXISTS idx_docs_project ON documentation_artifacts(project_id);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, read);
     CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
   `);
 
-  const addColumnSafe = (table: string, colDef: string) => {
-    try {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${colDef};`);
-    } catch {
-      // Column already exists
+  const addColumnSafe = (table: string, columnName: string, colDef: string) => {
+    const existingCols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!existingCols.some((c) => c.name === columnName)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnName} ${colDef};`);
     }
   };
-  addColumnSafe('projects', 'github_repo_row_id INTEGER');
-  addColumnSafe('projects', 'organization_id INTEGER');
-  addColumnSafe('github_connections', 'github_user_id INTEGER');
-  addColumnSafe('github_connections', "auth_mode TEXT NOT NULL DEFAULT 'oauth'");
-  addColumnSafe('repository_configurations', 'installation_id INTEGER');
-  addColumnSafe('agent_tasks', "plan_json TEXT NOT NULL DEFAULT '[]'");
-  addColumnSafe('agent_tasks', "report_json TEXT NOT NULL DEFAULT '{}'");
-  addColumnSafe('detected_issues', "finding_certainty TEXT NOT NULL DEFAULT 'confirmed'");
+  addColumnSafe('projects', 'github_repo_row_id', 'INTEGER');
+  addColumnSafe('projects', 'organization_id', 'INTEGER');
+  addColumnSafe('github_connections', 'github_user_id', 'INTEGER');
+  addColumnSafe('github_connections', 'auth_mode', "TEXT NOT NULL DEFAULT 'oauth'");
+  addColumnSafe('repository_configurations', 'installation_id', 'INTEGER');
+  addColumnSafe('agent_tasks', 'plan_json', "TEXT NOT NULL DEFAULT '[]'");
+  addColumnSafe('agent_tasks', 'report_json', "TEXT NOT NULL DEFAULT '{}'");
+  addColumnSafe('detected_issues', 'finding_certainty', "TEXT NOT NULL DEFAULT 'confirmed'");
   try {
     db.exec(`UPDATE llm_settings SET gemini_model = 'gemini-2.5-flash' WHERE gemini_model = 'gemini-4-hydrogen';`);
   } catch {

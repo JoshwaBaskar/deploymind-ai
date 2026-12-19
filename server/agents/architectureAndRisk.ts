@@ -284,7 +284,7 @@ export function analyzeDeploymentLogs(logText: string): {
       recommendation: 'Increase container RAM allocation or set NODE_OPTIONS="--max-old-space-size=2048" during builds.',
     });
   }
-  if (/EADDRINUSE|failed to bind|PORT/i.test(safe)) {
+  if (/EADDRINUSE|failed to bind|\bPORT\b|port \d+ is already/i.test(safe)) {
     issues.push({
       pattern: 'Port Binding Misconfiguration',
       cause: 'Application did not bind to the platform-injected PORT environment variable or 0.0.0.0.',
@@ -430,6 +430,7 @@ export async function assessReleaseRisk(projectId: number, releaseRef = 'HEAD'):
       const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
         cwd: project.workspace_path,
         timeout: 4000,
+        env: { PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin' },
       });
       changedFiles = stdout
         .split(/\r?\n/)

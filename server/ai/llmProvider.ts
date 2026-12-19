@@ -68,13 +68,12 @@ export async function checkLLMHealth(config: LLMConfig): Promise<LLMHealthStatus
   let ollamaReachable = false;
   let ollamaModels: string[] = [];
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2000);
     const res = await fetch(`${config.ollamaBaseUrl.replace(/\/$/, '')}/api/tags`, {
       signal: controller.signal,
     });
-    clearTimeout(timer);
     if (res.ok) {
       const data = (await res.json()) as { models?: Array<{ name: string }> };
       ollamaReachable = true;
@@ -82,6 +81,8 @@ export async function checkLLMHealth(config: LLMConfig): Promise<LLMHealthStatus
     }
   } catch {
     ollamaReachable = false;
+  } finally {
+    clearTimeout(timer);
   }
 
   const geminiKey = process.env.GEMINI_API_KEY;
@@ -195,6 +196,12 @@ async function callGeminiRaw(
   throw lastError;
 }
 
+function parseJsonFromLLM(raw: string): unknown {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return JSON.parse(fenced ? fenced[1] : trimmed) as unknown;
+}
+
 /**
  * Modular provider-agnostic JSON completion used across specialized DeployMind agents.
  * Falls back transparently to deterministic output and marks `isDeterministicFallback: true`.
@@ -213,7 +220,7 @@ export async function generateStructuredAI<T extends Record<string, unknown>>(op
   if (tryOllama) {
     try {
       const raw = await callOllamaRaw(systemPrompt, userPrompt, config, true);
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = parseJsonFromLLM(raw);
       const validated = validate(parsed);
       if (validated) {
         return {
@@ -230,7 +237,7 @@ export async function generateStructuredAI<T extends Record<string, unknown>>(op
     try {
       const modelName = normalizeGeminiModel(config.geminiModel);
       const raw = await callGeminiRaw(systemPrompt, userPrompt, config, true);
-      const parsed = JSON.parse(raw) as unknown;
+      const parsed = parseJsonFromLLM(raw);
       const validated = validate(parsed);
       if (validated) {
         return {

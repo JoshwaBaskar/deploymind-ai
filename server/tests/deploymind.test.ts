@@ -142,15 +142,24 @@ test('End-to-end API flow: register -> upload ZIP -> detect issue -> repair diff
     assert.ok(repairData.repair.branch_name.startsWith('deploymind/fix-'));
     assert.ok(repairData.files[0].diff_text.includes('shell=False'));
 
-    // 5. Approve & verify repair in isolated git branch + python3 unittest
+    // 5. Approve & verify repair: syntax check runs safely, while untrusted unittest execution
+    // is disabled by default without a container/microVM sandbox (must NOT falsely mark verified).
     const approveRes = await fetch(`${baseUrl}/repairs/${repairData.repair.id}/approve`, {
       method: 'POST',
       headers: authHeaders,
     });
     assert.equal(approveRes.status, 200);
-    const approveData = (await approveRes.json()) as { allPassed: boolean; commitSha: string | null };
-    assert.equal(approveData.allPassed, true);
+    const approveData = (await approveRes.json()) as {
+      allPassed: boolean;
+      status: string;
+      commitSha: string | null;
+      verificationResults: Array<{ command: string; passed: number }>;
+    };
+    assert.equal(approveData.allPassed, false);
+    assert.equal(approveData.status, 'unverified');
     assert.ok(approveData.commitSha);
+    assert.ok(approveData.verificationResults.some((v) => v.command.includes('py_compile') && v.passed === 1));
+    assert.ok(approveData.verificationResults.some((v) => v.command === 'sandbox-test-execution' && v.passed === 0));
 
     // 6. Verify monitoring SSRF endpoint protection rejects localhost URLs
     const ssrfRes = await fetch(`${baseUrl}/monitoring`, {
@@ -173,8 +182,9 @@ test('End-to-end API flow: register -> upload ZIP -> detect issue -> repair diff
       headers: { Authorization: `Bearer ${loginData.token}` },
     });
     assert.equal(overviewRes.status, 200);
-    const overviewData = (await overviewRes.json()) as { metrics: { issuesRepaired: number } };
-    assert.equal(overviewData.metrics.issuesRepaired, 1);
+    const overviewData = (await overviewRes.json()) as { metrics: { issuesRepaired: number; errorsDetected: number } };
+    assert.equal(overviewData.metrics.issuesRepaired, 0);
+    assert.ok(overviewData.metrics.errorsDetected >= 1);
 
     // 7b. Verify project source file tree & read endpoint enforces path safety
     const filesListRes = await fetch(`${baseUrl}/projects/${uploadData.project.id}/files`, {
@@ -255,12 +265,14 @@ test('GitHub App RS256 JWT, credential encryption, and OAuth state nonce binding
   assert.equal(verified, true);
 
   // 3. OAuth state + cookie nonce binding (single-use + mismatch rejection)
-  const { state, nonce } = createGitHubOAuthState(42, 'oauth');
+  const { db } = await import('../db/database.ts');
+  const existingUser = db.prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get() as { id: number };
+  const { state, nonce } = createGitHubOAuthState(existingUser.id, 'oauth');
   assert.equal(consumeGitHubOAuthState(state, 'wrong-nonce'), null);
-  const { state: s2, nonce: n2 } = createGitHubOAuthState(42, 'install');
+  const { state: s2, nonce: n2 } = createGitHubOAuthState(existingUser.id, 'install');
   const entry = consumeGitHubOAuthState(s2, n2);
   assert.ok(entry);
-  assert.equal(entry.userId, 42);
+  assert.equal(entry.userId, existingUser.id);
   assert.equal(entry.mode, 'install');
   assert.equal(consumeGitHubOAuthState(s2, n2), null); // replay blocked
 
@@ -697,9 +709,13 @@ test('All-in-One 14-Agent Platform: registry, code review, log debugger, test ge
       headers: ownerHeaders,
     });
     assert.equal(runTestRes.status, 200);
-    const runTestJson = (await runTestRes.json()) as { test: { status: string }; execution: { passed: boolean } };
-    assert.ok(['passed', 'failed'].includes(runTestJson.test.status));
-    assert.equal(runTestJson.execution.passed, runTestJson.test.status === 'passed');
+    const runTestJson = (await runTestRes.json()) as {
+      test: { status: string };
+      execution: { passed: boolean; executed: boolean };
+    };
+    assert.equal(runTestJson.execution.executed, false);
+    assert.equal(runTestJson.execution.passed, false);
+    assert.equal(runTestJson.test.status, 'generated');
 
     // 9. Dependency Intelligence + Architecture Intelligence + Deployment Log Analyzer + Release Risk
     const depsRes = await fetch(`${baseUrl}/dependencies?projectId=${projectId}`, { headers: ownerHeaders });
@@ -1094,121 +1110,6 @@ test('Audit regression suite: validation, JSON 404, SSRF, path traversal, expire
    
 
     const failApprove = await fetch(`${baseUrl}/repairs/${badRepairId}/approve`, { method: 'POST', headers });
-    console.log('FAILED REPAIR RESPONSE:', await failApprove.clone().text());
-    const committedApp = execFileSync(
-      'git',
-      ['show', `${projData.project.default_branch}:app.py`],
-      {
-        cwd: workspacePath,
-        encoding: 'utf-8',
-      }
-    );
-    console.log('ORIGINAL MATCHES DEFAULT BRANCH:', origApp === committedApp);
-    const gitDiff = execFileSync(
-      'git',
-      ['diff', '--', 'app.py'],
-      {
-        cwd: workspacePath,
-        encoding: 'utf-8',
-      }
-    );
-    console.log('REMAINING APP.PY DIFF:', gitDiff);
-    console.log(
-  'GIT EOL:',
-  execFileSync('git', ['ls-files', '--eol', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-
-console.log(
-  'GIT STATUS:',
-  execFileSync('git', ['status', '--short'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-console.log(
-  'GIT RAW DIFF:',
-   execFileSync('git', ['diff', '--raw', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-
-console.log(
-  'STAGED APP.PY DIFF:',
-  execFileSync('git', ['diff', '--cached', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  })
-);
-
-console.log(
-  'RAW PORCELAIN STATUS:',
-  JSON.stringify(
-    execFileSync('git', ['status', '--porcelain=v1'], {
-      cwd: workspacePath,
-      encoding: 'utf-8',
-    })
-  )
-);
-
-console.log(
-  'TEMP GIT AUTOCRLF:',
-  execFileSync('git', ['config', '--get', 'core.autocrlf'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-
-console.log(
-  'TEMP GIT ATTRIBUTES:',
-  execFileSync('git', ['check-attr', '-a', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  })
-);
-
-console.log(
-  'GIT INDEX DETAILS:',
-  execFileSync('git', ['ls-files', '--debug', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  })
-);
-
-console.log(
-  'APP FILE HASH:',
-  execFileSync('git', ['hash-object', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-
-console.log(
-  'HEAD FILE HASH:',
-  execFileSync('git', ['rev-parse', 'HEAD:app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  }).trim()
-);
-console.log(
-  'GIT DIFF FILES:',
-  execFileSync('git', ['diff-files', '--raw', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  })
-);
-
-console.log(
-  'GIT TRACKING FLAGS:',
-  execFileSync('git', ['ls-files', '-v', '--', 'app.py'], {
-    cwd: workspacePath,
-    encoding: 'utf-8',
-  })
-);
-
     assert.equal(failApprove.status, 200);
     const failJson = (await failApprove.json()) as { allPassed: boolean };
     assert.equal(failJson.allPassed, false);
@@ -1445,6 +1346,279 @@ test('Pre-production hardening: Cache-Control, float ID rejection, session pruni
         // ignore
       }
     }
+    server.close();
+  }
+});
+
+test('TypeScript diagnostics detect TS2307, TS2322, and undefined env vars without duplicates', async () => {
+  const { analyzeProjectWorkspace } = await import('../analyzers/projectAnalyzer.ts');
+  const { analyzeDeploymentLogs } = await import('../agents/architectureAndRisk.ts');
+
+  const tsDir = path.join(tmpBase, 'ts-broken-test');
+  fs.mkdirSync(path.join(tsDir, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tsDir, 'package.json'),
+    JSON.stringify({ name: 'deploymind-broken-test', version: '1.0.0', dependencies: {} }, null, 2)
+  );
+  fs.writeFileSync(
+    path.join(tsDir, 'src', 'index.ts'),
+    [
+      "import dotenv from 'dotenv';",
+      'dotenv.config();',
+      'const port: number = "3000";',
+      'const appName: string = process.env.APP_NAME;',
+      'console.log(port, appName);',
+    ].join('\n')
+  );
+
+  const report = await analyzeProjectWorkspace(tsDir);
+  assert.ok(report.languages.includes('TypeScript'));
+
+  const ts2307 = report.findings.filter((f) => f.ruleId === 'ts-compiler-2307');
+  assert.equal(ts2307.length, 1);
+  assert.equal(ts2307[0].filePath, 'src/index.ts');
+  assert.equal(ts2307[0].lineNumber, 1);
+  assert.equal(ts2307[0].category, 'dependency');
+  assert.ok(ts2307[0].suggestedSolution.includes('dotenv'));
+
+  const ts2322 = report.findings.filter((f) => f.ruleId === 'ts-compiler-2322');
+  assert.equal(ts2322.length, 2);
+  assert.ok(ts2322.some((f) => f.lineNumber === 3 && f.errorMessage.includes('number')));
+  assert.ok(ts2322.some((f) => f.lineNumber === 4 && f.errorMessage.includes('undefined')));
+
+  // No noisy TS2580 "Cannot find name 'process'" when @types/node is absent
+  assert.equal(report.findings.filter((f) => f.ruleId === 'ts-compiler-2580').length, 0);
+
+  // Deployment log analyzer must not false-positive on "report" / "support"
+  const logAnalysis = analyzeDeploymentLogs('Build report generated. Contact support for export details.');
+  assert.equal(logAnalysis.detectedIssues.length, 0);
+});
+
+test('GitHub archive download handles auth headers, HTTP 429 retry/backoff, size limits, and workspace preservation', async () => {
+  const {
+    ArchiveLimitError,
+    GitHubApiError,
+    downloadGitHubArchiveToWorkspace,
+    validateBranchName,
+    validateRepoFullName,
+  } = await import('../github/githubClient.ts');
+
+  assert.throws(() => validateRepoFullName('../evil/repo'));
+  assert.throws(() => validateBranchName('--upload-pack=evil'));
+  assert.equal(validateRepoFullName('JoshwaBaskar/deploymind-broken-test'), 'JoshwaBaskar/deploymind-broken-test');
+
+  const validZip = new AdmZip();
+  validZip.addFile('owner-repo-abc123/index.ts', Buffer.from('export const ok = true;\n'));
+  const zipBytes = validZip.toBuffer();
+
+  const existingDir = path.join(tmpBase, 'gh-preserve-ws');
+  fs.mkdirSync(existingDir, { recursive: true });
+  fs.writeFileSync(path.join(existingDir, 'keep.txt'), 'original-content');
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1. Mock 429 with Retry-After: 0 followed by 200 ZIP success, asserting auth headers
+    let calls = 0;
+    let sawAuthHeader = false;
+    let sawApiVersion = false;
+    globalThis.fetch = (async (_url, init) => {
+      calls++;
+      const headers = new Headers(init?.headers);
+      if (headers.get('authorization') === 'Bearer ghs_test_installation_token') sawAuthHeader = true;
+      if (headers.get('x-github-api-version') === '2022-11-28') sawApiVersion = true;
+      if (calls === 1) {
+        return new Response('rate limit exceeded', {
+          status: 429,
+          headers: { 'Retry-After': '0' },
+        });
+      }
+      return new Response(new Uint8Array(zipBytes), {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      });
+    }) as typeof fetch;
+
+    const count = await downloadGitHubArchiveToWorkspace(
+      'ghs_test_installation_token',
+      'octocat/hello-world',
+      'main',
+      existingDir
+    );
+    assert.equal(count, 1);
+    assert.equal(calls, 2);
+    assert.equal(sawAuthHeader, true);
+    assert.equal(sawApiVersion, true);
+    assert.ok(fs.existsSync(path.join(existingDir, 'index.ts')));
+
+    // 2. Mock long Retry-After 429 -> fails fast without endless retrying & preserves existing workspace
+    fs.writeFileSync(path.join(existingDir, 'preserved.txt'), 'do-not-delete');
+    let rateCalls = 0;
+    globalThis.fetch = (async () => {
+      rateCalls++;
+      return new Response('secondary rate limit', {
+        status: 429,
+        headers: { 'Retry-After': '3600' },
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () => downloadGitHubArchiveToWorkspace('ghs_tok', 'JoshwaBaskar/linux', 'master', existingDir),
+      (err: unknown) => err instanceof GitHubApiError && err.status === 429 && err.retryAfterSeconds === 3600
+    );
+    assert.equal(rateCalls, 1);
+    assert.equal(fs.readFileSync(path.join(existingDir, 'preserved.txt'), 'utf8'), 'do-not-delete');
+
+    // 3. Mock oversized Content-Length -> ArchiveLimitError (413) & preserves workspace
+    globalThis.fetch = (async () =>
+      new Response('', {
+        status: 200,
+        headers: { 'Content-Length': String(200 * 1024 * 1024) },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => downloadGitHubArchiveToWorkspace('ghs_tok', 'JoshwaBaskar/linux', 'master', existingDir),
+      (err: unknown) => err instanceof ArchiveLimitError && err.status === 413
+    );
+    assert.equal(fs.readFileSync(path.join(existingDir, 'preserved.txt'), 'utf8'), 'do-not-delete');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('OAuth callback config, CSRF cookie enforcement, installation ownership check, and guidance-only repair safety', async () => {
+  const { createGitHubOAuthState, getGitHubCallbackUri } = await import('../oauthHelpers.ts');
+  const { encryptSecret, redactSecrets } = await import('../security/guardrails.ts');
+  const { db } = await import('../db/database.ts');
+  const { server } = await createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  // Verify local vs production callback URI resolution
+  const savedFrontend = process.env.FRONTEND_URL;
+  const savedCallback = process.env.GITHUB_CALLBACK_URL;
+  const savedNodeEnv = process.env.NODE_ENV;
+  try {
+    delete process.env.GITHUB_CALLBACK_URL;
+    delete process.env.FRONTEND_URL;
+    process.env.NODE_ENV = 'development';
+    assert.equal(getGitHubCallbackUri(), 'http://localhost:3000/api/github/callback');
+    process.env.NODE_ENV = 'production';
+    assert.equal(getGitHubCallbackUri(), 'https://deploymind-ai.vercel.app/api/github/callback');
+  } finally {
+    if (savedFrontend !== undefined) process.env.FRONTEND_URL = savedFrontend;
+    else delete process.env.FRONTEND_URL;
+    if (savedCallback !== undefined) process.env.GITHUB_CALLBACK_URL = savedCallback;
+    else delete process.env.GITHUB_CALLBACK_URL;
+    if (savedNodeEnv !== undefined) process.env.NODE_ENV = savedNodeEnv;
+    else delete process.env.NODE_ENV;
+  }
+
+  try {
+    // 1. Register returns csrfToken & cookie auth enforces CSRF + Origin on unsafe requests
+    const regRes = await fetch(`${baseUrl}/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'csrf-user@deploymind.test',
+        name: 'CSRF Tester',
+        password: 'StrongPassword123!',
+        provisionSamples: false,
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const setCookie = regRes.headers.get('set-cookie') || '';
+    const sessionCookiePair = setCookie.split(';')[0];
+    assert.ok(sessionCookiePair.startsWith('deploymind_session='));
+    const regJson = (await regRes.json()) as { token: string; csrfToken: string; user: { id: number } };
+    assert.ok(regJson.csrfToken && regJson.csrfToken.length === 64);
+
+    // Unsafe request with cookie ONLY (no Origin / CSRF) -> 403
+    const noCsrf = await fetch(`${baseUrl}/notifications/read-all`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookiePair },
+    });
+    assert.equal(noCsrf.status, 403);
+
+    // Unsafe request with cookie + Origin + wrong CSRF -> 403
+    const badCsrf = await fetch(`${baseUrl}/notifications/read-all`, {
+      method: 'POST',
+      headers: {
+        Cookie: sessionCookiePair,
+        Origin: 'http://localhost:3000',
+        'X-CSRF-Token': '0'.repeat(64),
+      },
+    });
+    assert.equal(badCsrf.status, 403);
+
+    // Unsafe request with cookie + Origin + valid CSRF -> 200
+    const goodCsrf = await fetch(`${baseUrl}/notifications/read-all`, {
+      method: 'POST',
+      headers: {
+        Cookie: sessionCookiePair,
+        Origin: 'http://localhost:3000',
+        'X-CSRF-Token': regJson.csrfToken,
+      },
+    });
+    assert.equal(goodCsrf.status, 200);
+
+    // 2. Guidance-only repair proposal for a TypeScript issue must NOT corrupt the .ts file with `#` comments
+    const projRes = await fetch(`${baseUrl}/projects`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${regJson.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'TS Repair Safety',
+        files: [
+          { path: 'package.json', content: JSON.stringify({ name: 'ts-safety', version: '1.0.0' }) },
+          { path: 'src/app.ts', content: 'const count: number = "not-a-number";\nconsole.log(count);\n' },
+        ],
+      }),
+    });
+    assert.equal(projRes.status, 201);
+    const projJson = (await projRes.json()) as { project: { id: number } };
+    const detailRes = await fetch(`${baseUrl}/projects/${projJson.project.id}`, {
+      headers: { Authorization: `Bearer ${regJson.token}` },
+    });
+    const detail = (await detailRes.json()) as { issues: Array<{ id: number; file_path: string }> };
+    const tsIssue = detail.issues.find((i) => i.file_path === 'src/app.ts');
+    assert.ok(tsIssue);
+
+    const repairRes = await fetch(`${baseUrl}/issues/${tsIssue.id}/repair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${regJson.token}` },
+    });
+    assert.equal(repairRes.status, 201);
+    const repairData = (await repairRes.json()) as {
+      files: Array<{ file_path: string; proposed_content: string }>;
+    };
+    assert.ok(repairData.files[0].file_path.endsWith('.md'));
+
+    // 3. Multi-tenant OAuth callback blocks linking an unowned installation_id
+    const savedAppId = process.env.GITHUB_APP_ID;
+    const savedAppKey = process.env.GITHUB_APP_PRIVATE_KEY;
+    try {
+      process.env.GITHUB_APP_ID = '12345';
+      process.env.GITHUB_APP_PRIVATE_KEY = '-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----';
+      const { state, nonce } = createGitHubOAuthState(regJson.user.id, 'install');
+      const hijackRes = await fetch(
+        `${baseUrl}/github/callback?state=${encodeURIComponent(state)}&installation_id=999999`,
+        {
+          headers: { Cookie: `deploymind_gh_state_nonce=${encodeURIComponent(nonce)}` },
+        }
+      );
+      assert.equal(hijackRes.status, 403);
+    } finally {
+      if (savedAppId !== undefined) process.env.GITHUB_APP_ID = savedAppId;
+      else delete process.env.GITHUB_APP_ID;
+      if (savedAppKey !== undefined) process.env.GITHUB_APP_PRIVATE_KEY = savedAppKey;
+      else delete process.env.GITHUB_APP_PRIVATE_KEY;
+    }
+
+    // 4. Seeded GitHub ghs_ token is encrypted & redacted
+    assert.ok(!redactSecrets('token=ghs_1234567890abcdef1234567890').includes('ghs_1234567890'));
+    assert.ok(encryptSecret('ghs_1234567890abcdef1234567890').length > 20);
+    assert.ok(db.prepare('SELECT COUNT(*) AS cnt FROM oauth_states').get());
+  } finally {
     server.close();
   }
 });

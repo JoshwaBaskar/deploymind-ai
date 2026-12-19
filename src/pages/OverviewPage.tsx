@@ -348,7 +348,7 @@ export function OverviewPage() {
                 <Link
                   key={`task-${t.id}`}
                   to="/agent"
-                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/10/60 transition-colors"
+                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/5 transition-colors"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
@@ -366,7 +366,7 @@ export function OverviewPage() {
                   <Link
                     key={p.id}
                     to={`/projects/${p.id}`}
-                    className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/10/60 transition-colors"
+                    className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/5 transition-colors"
                   >
                     <div className="min-w-0">
                       <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">{p.name}</div>
@@ -398,7 +398,7 @@ export function OverviewPage() {
                 <Link
                   key={`rep-${r.id}`}
                   to={`/repairs?repairId=${r.id}`}
-                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/10/60 transition-colors"
+                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/5 transition-colors"
                 >
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">{r.summary}</div>
@@ -415,7 +415,7 @@ export function OverviewPage() {
                   href={pr.pr_url || '#'}
                   target="_blank"
                   rel="noreferrer"
-                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/10/60 transition-colors"
+                  className="px-5 py-3 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-white/5 transition-colors"
                 >
                   <div className="min-w-0 flex items-center gap-2">
                     <GitPullRequest className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
@@ -520,7 +520,7 @@ export function OverviewPage() {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1d2940]/80">
                 {data!.recentActivities.map((act) => (
-                  <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-white/10/50">
+                  <tr key={act.id} className="hover:bg-slate-50 dark:hover:bg-white/5">
                     <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {act.agent_name}
                     </td>

@@ -14,10 +14,31 @@ from app.security.guardrails import redact_secrets, resolve_safe_path
 
 class TestDeployMindBackend(unittest.TestCase):
     def test_secret_redaction(self):
-        raw = "Authorization: Bearer super_secret_token_value_123456 and key=AIzaSy123456789012345678901"
+        raw = "Authorization: Bearer super_secret_token_value_123456 and key=AIzaSy123456789012345678901 ghs_1234567890abcdef1234567890"
         cleaned = redact_secrets(raw)
         self.assertNotIn("super_secret_token_value", cleaned)
         self.assertNotIn("AIzaSy123456", cleaned)
+        self.assertNotIn("ghs_1234567890", cleaned)
+
+    def test_sandbox_disables_untrusted_test_execution_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.environ.pop("DEPLOYMIND_ENABLE_LOCAL_TEST_EXECUTION", None)
+            res = run_isolated_command(["python3", "-m", "unittest"], root)
+            self.assertFalse(res["passed"])
+            self.assertFalse(res["executed"])
+            with self.assertRaises(ValueError):
+                run_isolated_command(["python3", "-m", "py_compile", "-c"], root)
+
+    def test_env_var_extraction_and_posix_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sub = root / "pkg"
+            sub.mkdir()
+            (sub / "cfg.py").write_text('import os\nDB = os.getenv("DATABASE_URL")\n', encoding="utf-8")
+            report = analyze_workspace(root)
+            self.assertIn("DATABASE_URL", report["env_vars"])
+            self.assertTrue(all("\\" not in f["file_path"] for f in report["findings"]))
 
     def test_path_confinement_blocks_traversal(self):
         with tempfile.TemporaryDirectory() as tmp:

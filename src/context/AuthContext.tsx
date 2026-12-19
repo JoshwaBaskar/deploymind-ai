@@ -18,6 +18,7 @@ import type { User } from '../types/deploymind.ts';
 interface AuthContextValue {
   user: User | null;
   token: string | null;
+  loading: boolean;
   theme: 'dark' | 'light';
   toggleTheme: () => void;
   login: (email: string, password: string) => Promise<void>;
@@ -39,6 +40,7 @@ export function AuthProvider({
 }) {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
 
   useEffect(() => {
@@ -60,8 +62,8 @@ export function AuthProvider({
         );
 
         if (!cancelled) {
-          setUser(res.data.user);
           setCsrfToken(csrfRes.data.csrfToken);
+          setUser(res.data.user);
         }
       } catch {
         if (!cancelled) {
@@ -69,6 +71,10 @@ export function AuthProvider({
           setCsrfToken(null);
           setToken(null);
           setUser(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
         }
       }
     };
@@ -98,18 +104,21 @@ export function AuthProvider({
   const login = async (email: string, password: string) => {
     const res = await apiClient.post<{
       token: string;
+      csrfToken?: string;
       user: User;
     }>('/auth/login', { email, password });
 
     setAuthToken(res.data.token);
     setToken(res.data.token);
+
+    if (res.data.csrfToken) {
+      setCsrfToken(res.data.csrfToken);
+    } else {
+      const csrfRes = await apiClient.get<{ csrfToken: string }>('/auth/csrf');
+      setCsrfToken(csrfRes.data.csrfToken);
+    }
+
     setUser(res.data.user);
-
-    const csrfRes = await apiClient.get<{ csrfToken: string }>(
-      '/auth/csrf'
-    );
-
-    setCsrfToken(csrfRes.data.csrfToken);
   };
 
   const register = async (
@@ -120,6 +129,7 @@ export function AuthProvider({
   ) => {
     const res = await apiClient.post<{
       token: string;
+      csrfToken?: string;
       user: User;
     }>('/auth/register', {
       email,
@@ -130,13 +140,15 @@ export function AuthProvider({
 
     setAuthToken(res.data.token);
     setToken(res.data.token);
+
+    if (res.data.csrfToken) {
+      setCsrfToken(res.data.csrfToken);
+    } else {
+      const csrfRes = await apiClient.get<{ csrfToken: string }>('/auth/csrf');
+      setCsrfToken(csrfRes.data.csrfToken);
+    }
+
     setUser(res.data.user);
-
-    const csrfRes = await apiClient.get<{ csrfToken: string }>(
-      '/auth/csrf'
-    );
-
-    setCsrfToken(csrfRes.data.csrfToken);
   };
 
   const logout = async () => {
@@ -157,6 +169,7 @@ export function AuthProvider({
       value={{
         user,
         token,
+        loading,
         theme,
         toggleTheme,
         login,

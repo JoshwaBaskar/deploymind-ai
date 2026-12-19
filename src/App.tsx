@@ -30,8 +30,16 @@ import { TeamCollaborationPage } from './pages/TeamCollaborationPage.tsx';
 import { TestVerificationPage } from './pages/TestVerificationPage.tsx';
 
 function ProtectedRoutes() {
-  const { user } = useAuth();
+  const { user, loading } = useAuth();
   const [authView, setAuthView] = useState<'landing' | 'login' | 'register'>('landing');
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[#060E1F] text-slate-300 text-sm">
+        Restoring workspace session...
+      </div>
+    );
+  }
 
   if (!user) {
     if (authView === 'landing') {

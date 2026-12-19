@@ -53,13 +53,23 @@ const IGNORED_DIRS = new Set([
   '.pytest_cache',
 ]);
 
+const MAX_WALK_FILES = 2000;
+const MAX_SCAN_FILE_BYTES = 1024 * 1024; // 1 MB
+
 function walkWorkspace(rootDir: string): { files: string[]; directories: string[] } {
   const files: string[] = [];
   const directories: string[] = [];
 
   function recurse(currentDir: string) {
-    const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    if (files.length >= MAX_WALK_FILES) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
     for (const entry of entries) {
+      if (files.length >= MAX_WALK_FILES) break;
       if (IGNORED_DIRS.has(entry.name)) continue;
       const fullPath = path.join(currentDir, entry.name);
       const relPath = path.relative(rootDir, fullPath).replace(/\\/g, '/');
@@ -199,24 +209,183 @@ function synthesizeFallbackFix(
     confidence: 75,
   };
 }
+function buildTsDiagnosticGuidance(
+  code: number,
+  message: string,
+  declaredDeps: Set<string>
+): {
+  category: string;
+  severity: DetectedFinding['severity'];
+  rootCause: string;
+  aiExplanation: string;
+  suggestedSolution: string;
+  changeReason: string;
+  confidence: number;
+} {
+  if (code === 2307) {
+    const modMatch = message.match(/Cannot find module '([^']+)'/);
+    const modName = modMatch ? modMatch[1] : '';
+    const isRelative = modName.startsWith('.') || modName.startsWith('/');
+    const basePkg = modName.startsWith('@')
+      ? modName.split('/').slice(0, 2).join('/')
+      : modName.split('/')[0];
+    const inPackageJson = basePkg ? declaredDeps.has(basePkg) : false;
+
+    return {
+      category: isRelative ? 'type_error' : 'dependency',
+      severity: 'High',
+      rootCause: isRelative
+        ? `Relative import "${modName}" does not resolve to an existing file in the repository.`
+        : inPackageJson
+        ? `Module "${modName}" is listed in package.json, but its type declarations or installed package are unavailable during static analysis.`
+        : `Missing dependency: "${modName}" is imported in code but not declared in package.json.`,
+      aiExplanation: isRelative
+        ? `TypeScript cannot resolve the local path "${modName}" (TS2307). Builds and runtime execution will fail until the path or filename matches.`
+        : `TypeScript could not locate module "${modName}" (TS2307). ${
+            inPackageJson
+              ? 'Ensure dependencies are installed and @types/* declarations are present if the package ships without types.'
+              : `Installing "${basePkg}" and adding it to package.json dependencies resolves this compilation error.`
+          }`,
+      suggestedSolution: isRelative
+        ? `Verify the import path "${modName}", file extension, and case sensitivity.`
+        : inPackageJson
+        ? `Run npm install (and install @types/${basePkg} if applicable) before building.`
+        : `Add "${basePkg}" to package.json dependencies (\`npm install ${basePkg}\`) and commit the updated lockfile.`,
+      changeReason: isRelative ? `Fix unresolved relative import ${modName}.` : `Install/declare missing package ${basePkg || modName}.`,
+      confidence: inPackageJson ? 82 : 95,
+    };
+  }
+
+  if (code === 2322) {
+    const mentionsUndefined = /\bundefined\b/i.test(message);
+    return {
+      category: 'type_error',
+      severity: 'High',
+      rootCause: mentionsUndefined
+        ? `A possibly undefined value is assigned where a non-optional type is required (TS2322): ${message}`
+        : `Type mismatch detected during assignment (TS2322): ${message}`,
+      aiExplanation: mentionsUndefined
+        ? 'Under strict TypeScript checking, values such as environment variables (`process.env.*`) have type `string | undefined` and must be narrowed, defaulted, or validated before assigning to `string`.'
+        : 'The assigned expression type is incompatible with the target variable, parameter, or return type declaration, causing TypeScript compilation to fail.',
+      suggestedSolution: mentionsUndefined
+        ? 'Provide a fallback default (e.g., `process.env.VAR ?? "default"`), validate and throw if missing, or widen the target type to `string | undefined`.'
+        : 'Convert the value explicitly (e.g., `Number(...)`, `String(...)`) or update the type annotation so producer and consumer types match.',
+      changeReason: 'Resolve TypeScript TS2322 type mismatch.',
+      confidence: 94,
+    };
+  }
+
+  if (code === 18048 || code === 2532 || code === 18047) {
+    return {
+      category: 'type_error',
+      severity: 'High',
+      rootCause: `Unsafe access on a possibly undefined/null value (TS${code}): ${message}`,
+      aiExplanation:
+        'TypeScript strict null checks flagged a value (commonly an environment variable or optional property) that may be undefined or null at runtime, risking a TypeError crash.',
+      suggestedSolution:
+        'Add an explicit guard (`if (!val) throw new Error(...)`), nullish coalescing fallback (`val ?? defaultValue`), or optional chaining (`val?.prop`).',
+      changeReason: `Guard against undefined/null value (TS${code}).`,
+      confidence: 92,
+    };
+  }
+
+  if (code === 2345 || code === 2769) {
+    return {
+      category: 'type_error',
+      severity: 'High',
+      rootCause: `Incompatible function argument type (TS${code}): ${message}`,
+      aiExplanation:
+        'A function or constructor is called with an argument whose type does not satisfy the expected parameter signature.',
+      suggestedSolution: 'Cast/convert the argument to the expected type or fix the called function signature.',
+      changeReason: `Fix argument type mismatch (TS${code}).`,
+      confidence: 90,
+    };
+  }
+
+  if (code === 2580) {
+    return {
+      category: 'type_error',
+      severity: 'Medium',
+      rootCause: `Missing Node.js global type definition (TS2580): ${message}`,
+      aiExplanation:
+        'TypeScript cannot find a Node.js global (such as `process` or `Buffer`). Usually this means `@types/node` is missing from devDependencies or excluded by `tsconfig.json` `types`.',
+      suggestedSolution: 'Install `@types/node` as a devDependency and ensure it is not excluded in `tsconfig.json`.',
+      changeReason: 'Add missing Node.js type definitions.',
+      confidence: 88,
+    };
+  }
+
+  if (code === 2304 || code === 2339 || code === 7006) {
+    return {
+      category: 'type_error',
+      severity: code === 7006 ? 'Medium' : 'High',
+      rootCause: message,
+      aiExplanation: `TypeScript compiler diagnostic TS${code}: ${message}`,
+      suggestedSolution:
+        code === 7006
+          ? 'Add an explicit parameter type annotation to eliminate implicit `any`.'
+          : 'Verify the identifier spelling, imports, and interface/type declarations.',
+      changeReason: `Resolve TypeScript TS${code}.`,
+      confidence: 88,
+    };
+  }
+
+  return {
+    category: 'type_error',
+    severity: 'High',
+    rootCause: message,
+    aiExplanation: `TypeScript compiler reported diagnostic TS${code}: ${message}`,
+    suggestedSolution: 'Review the flagged expression and align types, imports, or null checks with strict TypeScript rules.',
+    changeReason: `Resolve TypeScript compiler error TS${code}.`,
+    confidence: 84,
+  };
+}
+
+const VIRTUAL_NODE_ENV_SHIM_NAME = '__deploymind_node_env_shim__.d.ts';
+const VIRTUAL_NODE_ENV_SHIM_CONTENT = `
+declare namespace NodeJS {
+  interface ProcessEnv {
+    [key: string]: string | undefined;
+  }
+  interface Process {
+    env: ProcessEnv;
+    cwd(): string;
+    exit(code?: number): never;
+    platform: string;
+    version: string;
+    argv: string[];
+  }
+}
+declare var process: NodeJS.Process;
+declare var console: {
+  log(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+  info(...args: unknown[]): void;
+  debug(...args: unknown[]): void;
+};
+`;
+
 function analyzeTypeScriptDiagnostics(
   workspacePath: string,
-  files: string[]
+  files: string[],
+  declaredDeps: Set<string>
 ): DetectedFinding[] {
   const findings: DetectedFinding[] = [];
+  const seenKeys = new Set<string>();
 
-  const tsFiles = files.filter((file) =>
-    /\.(ts|tsx)$/.test(file) &&
-    !file.endsWith('.d.ts')
+  const tsFiles = files.filter(
+    (file) => /\.(ts|tsx)$/.test(file) && !file.endsWith('.d.ts')
   );
 
   if (tsFiles.length === 0) {
     return findings;
   }
 
-  const compilerOptions: ts.CompilerOptions = {
+  let compilerOptions: ts.CompilerOptions = {
     target: ts.ScriptTarget.ES2020,
     module: ts.ModuleKind.CommonJS,
+    moduleResolution: ts.ModuleResolutionKind.Node10,
     strict: true,
     noEmit: true,
     skipLibCheck: true,
@@ -226,84 +395,113 @@ function analyzeTypeScriptDiagnostics(
     types: [],
   };
 
-  const normalizedFiles = tsFiles.map((file) =>
-    path.resolve(workspacePath, file)
-  );
+  // Safely load workspace tsconfig.json options when present (no code execution).
+  const tsconfigPath = path.join(workspacePath, 'tsconfig.json');
+  if (fs.existsSync(tsconfigPath)) {
+    try {
+      const readRes = ts.readConfigFile(tsconfigPath, (p) => fs.readFileSync(p, 'utf8'));
+      if (!readRes.error && readRes.config) {
+        const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, workspacePath);
+        compilerOptions = {
+          ...compilerOptions,
+          ...parsed.options,
+          noEmit: true,
+          skipLibCheck: true,
+          strict: parsed.options.strict ?? true,
+        };
+      }
+    } catch {
+      // Fall back to default strict compilerOptions
+    }
+  }
 
-  const rootNames = normalizedFiles.filter((file) =>
-    fs.existsSync(file)
-  );
+  const normalizedFiles = tsFiles.map((file) => path.resolve(workspacePath, file));
+  const rootNames = normalizedFiles.filter((file) => fs.existsSync(file));
+
+  // If workspace has no installed @types/node, supply a minimal virtual Node shim so
+  // `process.env.VAR` accurately reports TS2322/TS18048 (possibly undefined) instead of noisy TS2580.
+  const hasNodeTypes = fs.existsSync(path.join(workspacePath, 'node_modules', '@types', 'node'));
+  const shimPath = path.resolve(workspacePath, VIRTUAL_NODE_ENV_SHIM_NAME);
+  const effectiveRootNames = hasNodeTypes ? rootNames : [...rootNames, shimPath];
 
   try {
-    const host = ts.createCompilerHost(compilerOptions);
-    host.getCurrentDirectory = () => workspacePath;
+    const baseHost = ts.createCompilerHost(compilerOptions);
+    const host: ts.CompilerHost = {
+      ...baseHost,
+      getCurrentDirectory: () => workspacePath,
+      fileExists: (fileName) => {
+        if (!hasNodeTypes && path.resolve(fileName) === shimPath) return true;
+        return baseHost.fileExists(fileName);
+      },
+      readFile: (fileName) => {
+        if (!hasNodeTypes && path.resolve(fileName) === shimPath) return VIRTUAL_NODE_ENV_SHIM_CONTENT;
+        return baseHost.readFile(fileName);
+      },
+      getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+        if (!hasNodeTypes && path.resolve(fileName) === shimPath) {
+          return ts.createSourceFile(fileName, VIRTUAL_NODE_ENV_SHIM_CONTENT, languageVersion);
+        }
+        return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+      },
+    };
 
     const program = ts.createProgram({
-      rootNames,
+      rootNames: effectiveRootNames,
       options: compilerOptions,
       host,
     });
 
     const diagnostics = ts.getPreEmitDiagnostics(program);
+    const rootSet = new Set(normalizedFiles);
 
     for (const diagnostic of diagnostics) {
       if (!diagnostic.file || diagnostic.start === undefined) {
         continue;
       }
 
-      const filePath = path.relative(
-        workspacePath,
-        diagnostic.file.fileName
-      ).replace(/\\/g, '/');
-
-      if (!normalizedFiles.includes(path.resolve(diagnostic.file.fileName))) {
+      const absFile = path.resolve(diagnostic.file.fileName);
+      if (!rootSet.has(absFile)) {
         continue;
       }
 
-      const position = diagnostic.file.getLineAndCharacterOfPosition(
-        diagnostic.start
-      );
-
+      const filePath = path.relative(workspacePath, absFile).replace(/\\/g, '/');
+      const position = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
       const lineNumber = position.line + 1;
+      const diagnosticCode = diagnostic.code;
+
+      // Deduplicate identical diagnostic code on the same file & line
+      const dedupeKey = `${filePath}:${lineNumber}:TS${diagnosticCode}`;
+      if (seenKeys.has(dedupeKey)) {
+        continue;
+      }
+      seenKeys.add(dedupeKey);
 
       const message = redactSecrets(
-        ts.flattenDiagnosticMessageText(
-          diagnostic.messageText,
-          ' '
-        )
+        ts.flattenDiagnosticMessageText(diagnostic.messageText, ' ')
       );
-
       const sourceLines = diagnostic.file.text.split(/\r?\n/);
-      const codeSnippet = redactSecrets(
-        sourceLines[position.line] || ''
-      );
+      const codeSnippet = redactSecrets((sourceLines[position.line] || '').trim());
 
-      const diagnosticCode = diagnostic.code;
-      const ruleId = `ts-compiler-${diagnosticCode}`;
-
+      const guidance = buildTsDiagnosticGuidance(diagnosticCode, message, declaredDeps);
       const severity: DetectedFinding['severity'] =
-        diagnostic.category === ts.DiagnosticCategory.Error
-          ? 'High'
-          : 'Medium';
-
-      const synth = synthesizeFallbackFix(
-        'ts-compiler-error',
-        filePath,
-        diagnostic.file.text,
-        message
-      );
+        diagnostic.category === ts.DiagnosticCategory.Error ? guidance.severity : 'Medium';
 
       findings.push({
         issueCode: `TS-${diagnosticCode}-${lineNumber}`,
-        title: `TypeScript compiler error TS${diagnosticCode}`,
-        category: 'type_error',
+        title: `TypeScript TS${diagnosticCode} in ${filePath}:${lineNumber}`,
+        category: guidance.category,
         severity,
         filePath,
         lineNumber,
         errorMessage: message,
         codeSnippet,
-        ruleId,
-        ...synth,
+        ruleId: `ts-compiler-${diagnosticCode}`,
+        rootCause: guidance.rootCause,
+        aiExplanation: guidance.aiExplanation,
+        suggestedSolution: guidance.suggestedSolution,
+        proposedCode: null,
+        changeReason: guidance.changeReason,
+        confidence: guidance.confidence,
       });
     }
   } catch (error) {
@@ -325,8 +523,24 @@ export async function analyzeProjectWorkspace(workspacePath: string): Promise<Pr
   const dependencies: Array<{ name: string; version: string; source: string; dev: boolean }> = [];
   const referencedEnvVars = new Set<string>();
   const findings: DetectedFinding[] = [];
-// Run static TypeScript compiler diagnostics
-findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
+  const declaredNpmDeps = new Set<string>();
+  // Pre-read package.json deps so TS2307 diagnostics can identify missing vs uninstalled packages.
+  const prePkgPath = path.join(workspacePath, 'package.json');
+  if (fs.existsSync(prePkgPath)) {
+    try {
+      const prePkg = JSON.parse(fs.readFileSync(prePkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      for (const name of Object.keys({ ...(prePkg.dependencies || {}), ...(prePkg.devDependencies || {}) })) {
+        declaredNpmDeps.add(name);
+      }
+    } catch {
+      // Malformed package.json is reported below
+    }
+  }
+  // Run static TypeScript compiler diagnostics
+  findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files, declaredNpmDeps));
   // Detect languages from extensions
   for (const rel of files) {
     const ext = path.extname(rel).toLowerCase();
@@ -531,10 +745,9 @@ findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
           });
         }
       } catch (error) {
-        throw new Error(
-          `Python security scanner failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`
+        console.warn(
+          '[DeployMind] Python security scanner warning:',
+          error instanceof Error ? error.message : String(error)
         );
       }
     }
@@ -545,6 +758,11 @@ findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
   const jsFiles = files.filter((f) => /\.(js|mjs|cjs|ts|tsx|jsx)$/.test(f));
   for (const rel of jsFiles) {
     const fullPath = path.join(workspacePath, rel);
+    try {
+      if (fs.statSync(fullPath).size > MAX_SCAN_FILE_BYTES) continue;
+    } catch {
+      continue;
+    }
     const content = fs.readFileSync(fullPath, 'utf8');
     const lines = content.split(/\r?\n/);
 
@@ -578,9 +796,15 @@ findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
 
     // Collect process.env.VAR references & check JS security patterns
     lines.forEach((line, idx) => {
+      const trimmed = line.trim();
       const envMatches = line.matchAll(/process\.env\.([A-Z0-9_]+)/g);
       for (const m of envMatches) {
         referencedEnvVars.add(m[1]);
+      }
+
+      // Skip single-line comment lines for code security pattern rules
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) {
+        return;
       }
 
       if (/\beval\s*\(/.test(line)) {
@@ -665,6 +889,16 @@ findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
     });
   }
 
+  // Deduplicate findings by (ruleId, filePath, lineNumber)
+  const uniqueFindings: DetectedFinding[] = [];
+  const seenFindingKeys = new Set<string>();
+  for (const f of findings) {
+    const key = `${f.ruleId}|${f.filePath || ''}|${f.lineNumber ?? ''}`;
+    if (seenFindingKeys.has(key)) continue;
+    seenFindingKeys.add(key);
+    uniqueFindings.push(f);
+  }
+
   return {
     languages: [...langSet],
     frameworks: [...frameworkSet],
@@ -678,6 +912,6 @@ findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
       keyFiles: files.slice(0, 40),
     },
     referencedEnvVars: [...referencedEnvVars],
-    findings,
+    findings: uniqueFindings,
   };
 }

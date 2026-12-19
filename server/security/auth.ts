@@ -2,6 +2,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from '../db/database.ts';
+import { getAllowedOrigins, getEncryptionKey } from './guardrails.ts';
 
 export interface AuthUser {
   id: number;
@@ -36,26 +37,6 @@ const TEAM_ROLE_MAP: Record<string, ProjectAccessLevel> = {
 
 const SESSION_COOKIE_NAME = 'deploymind_session';
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
-
-
-function getAllowedOrigins(): string[] {
-  const configuredOrigins = [
-    process.env.FRONTEND_URL,
-    ...(process.env.DEPLOYMIND_ALLOWED_ORIGINS || '').split(','),
-  ];
-
-  return [
-    ...new Set(
-      [
-        ...configuredOrigins,
-        'http://localhost:3000',
-        'http://localhost:5173',
-      ]
-        .map((value) => value?.trim().replace(/\/+$/, ''))
-        .filter((value): value is string => Boolean(value))
-    ),
-  ];
-}
 
 
 export function getUserProjectAccess(
@@ -159,17 +140,24 @@ export function verifyPassword(
   password: string,
   storedHash: string
 ): boolean {
+  if (!password || !storedHash || typeof storedHash !== 'string') return false;
   const parts = storedHash.split(':');
 
   if (parts.length !== 2) return false;
 
   const [salt, keyHex] = parts;
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  const derivedBuf = crypto.scryptSync(password, salt, 64);
+  if (!salt || !/^[a-f0-9]+$/i.test(keyHex)) return false;
 
-  if (keyBuf.length !== derivedBuf.length) return false;
+  try {
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    const derivedBuf = crypto.scryptSync(password, salt, 64);
 
-  return crypto.timingSafeEqual(keyBuf, derivedBuf);
+    if (keyBuf.length !== derivedBuf.length) return false;
+
+    return crypto.timingSafeEqual(keyBuf, derivedBuf);
+  } catch {
+    return false;
+  }
 }
 
 export function hashToken(token: string): string {
@@ -194,13 +182,7 @@ export function createSessionForUser(
 }
 
 export function createCsrfToken(sessionToken: string): string {
-  const secret = process.env.DEPLOYMIND_ENCRYPTION_KEY;
-
-  if (!secret) {
-    throw new Error(
-      'DEPLOYMIND_ENCRYPTION_KEY is required for CSRF protection'
-    );
-  }
+  const secret = getEncryptionKey();
 
   return crypto
     .createHmac('sha256', secret)

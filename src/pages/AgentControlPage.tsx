@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -147,10 +147,14 @@ export function AgentControlPage() {
     loadTasks();
   }, [loadTasks]);
 
+  const selectedTaskIdRef = useRef<number | undefined>(undefined);
+  selectedTaskIdRef.current = selectedTask?.id;
+
   useEffect(() => {
     if (!token) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/agent?token=${encodeURIComponent(token)}`);
+    let reloadTimer: number | null = null;
     ws.onopen = () => setWsConnected(true);
     ws.onclose = () => setWsConnected(false);
     ws.onmessage = (evt) => {
@@ -165,14 +169,20 @@ export function AgentControlPage() {
             },
             ...prev.slice(0, 14),
           ]);
-          loadTasks(selectedTask?.id);
+          if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+          reloadTimer = window.setTimeout(() => {
+            loadTasks(selectedTaskIdRef.current);
+          }, 400);
         }
       } catch {
         // ignore malformed frame
       }
     };
-    return () => ws.close();
-  }, [loadTasks, selectedTask?.id, token]);
+    return () => {
+      if (reloadTimer !== null) window.clearTimeout(reloadTimer);
+      ws.close();
+    };
+  }, [loadTasks, token]);
 
   const runPipelineForProject = async (projectId: number) => {
     setRunning(true);
@@ -476,7 +486,7 @@ export function AgentControlPage() {
                       className={`w-full text-left px-5 py-3 flex items-center justify-between gap-2 transition-colors ${
                         selectedTask?.id === t.id
                           ? 'bg-blue-500/10'
-                          : 'hover:bg-slate-50 dark:hover:bg-white/10/50'
+                          : 'hover:bg-slate-50 dark:hover:bg-white/5'
                       }`}
                     >
                       <div className="min-w-0">

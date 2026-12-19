@@ -47,6 +47,11 @@ function GitHubMark({ className = 'h-5 w-5' }: { className?: string }) {
   );
 }
 
+function parseUtcTimestamp(raw: string): Date {
+  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+  return new Date(normalized.endsWith('Z') ? normalized : `${normalized}Z`);
+}
+
 export function GitHubConnectionsPage() {
   const navigate = useNavigate();
   const { pushToast } = useToast();
@@ -105,8 +110,16 @@ export function GitHubConnectionsPage() {
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
-      // Accept messages only from the Vercel callback.
-      if (event.origin !== 'https://deploymind-ai.vercel.app') {
+      // Accept messages only from the same origin serving this app (works for both local & production).
+      const allowedOrigins = new Set<string>([window.location.origin]);
+      if (data?.callbackUrl) {
+        try {
+          allowedOrigins.add(new URL(data.callbackUrl).origin);
+        } catch {
+          // Ignore malformed callback URL
+        }
+      }
+      if (!allowedOrigins.has(event.origin)) {
         return;
       }
 
@@ -146,38 +159,65 @@ export function GitHubConnectionsPage() {
       window.removeEventListener('message', handleMessage);
       stopPolling();
     };
-  }, [loadAll, pushToast, stopPolling]);
+  }, [data?.callbackUrl, loadAll, pushToast, stopPolling]);
 
   const startGitHubFlow = async (mode: 'oauth' | 'install') => {
     setError('');
     setConnectingMode(mode);
+
+    // Close any stale popup from a previous interrupted attempt.
+    if (popupRef.current && !popupRef.current.closed) {
+      popupRef.current.close();
+    }
+    stopPolling();
+
+    // Open synchronously during the user's button click so popup blockers allow it.
+    // Do NOT pass `noopener=no` — presence of the `noopener` keyword disables window.opener in some browsers.
+    const popup = window.open(
+      'about:blank',
+      'deploymind_github_oauth',
+      'width=680,height=760,resizable=yes,scrollbars=yes'
+    );
+
+    if (!popup) {
+      setConnectingMode(null);
+      setError('Popup blocked by browser. Allow popups for this site to authorize GitHub.');
+      return;
+    }
+
+    popupRef.current = popup;
+
     try {
       const res = await apiClient.get<{ url: string }>('/github/connect', {
         params: { mode },
         withCredentials: true,
       });
 
-      const popup = window.open(
-        res.data.url,
-        'deploymind_github_oauth',
-        'width=680,height=760,noopener=no'
-      );
-      if (!popup) {
-        setConnectingMode(null);
-        setError('Popup blocked by browser. Allow popups for this site to authorize GitHub.');
-        return;
+      if (!res.data.url || !res.data.url.startsWith('https://github.com/')) {
+        throw new Error('Server returned an unexpected GitHub authorization URL.');
       }
 
-      popupRef.current = popup;
-      stopPolling();
+      if (popup.closed) {
+        throw new Error('GitHub authorization window was closed.');
+      }
+
+      // Navigate the already-open popup to GitHub.
+      popup.location.href = res.data.url;
+
       pollTimerRef.current = window.setInterval(() => {
         if (!popup.closed) return;
+
         stopPolling();
         popupRef.current = null;
         setConnectingMode(null);
         loadAll(false);
       }, 500);
     } catch (err) {
+      stopPolling();
+      if (!popup.closed) {
+        popup.close();
+      }
+      popupRef.current = null;
       setConnectingMode(null);
       setError(extractErrorMessage(err));
     }
@@ -390,8 +430,8 @@ export function GitHubConnectionsPage() {
           />
           <MetricCard
             label="Last Sync"
-            value={latestSync ? new Date(latestSync + 'Z').toLocaleDateString() : 'Never'}
-            detail={latestSync ? new Date(latestSync + 'Z').toLocaleTimeString() : 'Awaiting sync'}
+            value={latestSync ? parseUtcTimestamp(latestSync).toLocaleDateString() : 'Never'}
+            detail={latestSync ? parseUtcTimestamp(latestSync).toLocaleTimeString() : 'Awaiting sync'}
             icon={<RefreshCw className="h-4 w-4" />}
             accentClass="text-emerald-500"
           />
@@ -520,7 +560,7 @@ export function GitHubConnectionsPage() {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1d2940]">
                 {filteredRepos.map((repo) => (
-                  <tr key={repo.id} className="hover:bg-slate-50 dark:hover:bg-white/10/50">
+                  <tr key={repo.id} className="hover:bg-slate-50 dark:hover:bg-white/5">
                     <td className="px-5 py-3 font-semibold text-slate-900 dark:text-white whitespace-nowrap">
                       <div className="flex items-center gap-2">
                         <Link to={`/repositories/${repo.id}`} className="hover:text-blue-500">
@@ -550,7 +590,7 @@ export function GitHubConnectionsPage() {
                       {repo.default_branch}
                     </td>
                     <td className="px-5 py-3 font-mono text-slate-500 tabular-nums whitespace-nowrap">
-                      {repo.last_synced_at ? new Date(repo.last_synced_at + 'Z').toLocaleDateString() : '—'}
+                      {repo.last_synced_at ? parseUtcTimestamp(repo.last_synced_at).toLocaleDateString() : '—'}
                     </td>
                     <td className="px-5 py-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-2">

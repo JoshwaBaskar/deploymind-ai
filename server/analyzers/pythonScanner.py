@@ -16,12 +16,17 @@ from pathlib import Path
 
 SECRET_VAR_RE = re.compile(r"(api_?key|secret|token|password|passwd|private_key)", re.IGNORECASE)
 IGNORED_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".pytest_cache"}
+PLACEHOLDER_RE = re.compile(r"\b(example|placeholder|changeme|your_[a-z_]+|dummy|sample|mock)\b", re.IGNORECASE)
+MAX_PY_FILES = 1500
+MAX_FILE_BYTES = 1024 * 1024
 
 
 def scan_python_file(file_path: Path, rel_path: str):
     findings = []
     env_vars = set()
     try:
+        if file_path.stat().st_size > MAX_FILE_BYTES:
+            return findings, env_vars, None
         source = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return findings, env_vars, str(exc)
@@ -117,8 +122,7 @@ def scan_python_file(file_path: Path, rel_path: str):
             for target in node.targets:
                 if isinstance(target, ast.Name) and SECRET_VAR_RE.search(target.id):
                     if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and len(node.value.value) >= 8:
-                        val_lower = node.value.value.lower()
-                        if not any(placeholder in val_lower for placeholder in ("example", "placeholder", "changeme", "your_", "test")):
+                        if not PLACEHOLDER_RE.search(node.value.value):
                             line_no = getattr(node, "lineno", 1)
                             findings.append({
                                 "issue_code": f"PY-SEC-SECRET-{line_no}",
@@ -158,6 +162,10 @@ def main():
         sys.exit(1)
 
     root = Path(sys.argv[1]).resolve()
+    if not root.is_dir():
+        print(json.dumps({"error": "Workspace directory does not exist", "python_files": [], "findings": [], "env_vars": []}))
+        sys.exit(0)
+
     all_findings = []
     all_env_vars = set()
     py_files = []
@@ -165,13 +173,17 @@ def main():
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
         for fname in filenames:
+            if len(py_files) >= MAX_PY_FILES:
+                break
             if fname.endswith(".py"):
                 full = Path(dirpath) / fname
-                rel = str(full.relative_to(root))
+                rel = full.relative_to(root).as_posix()
                 py_files.append(rel)
                 findings, envs, _ = scan_python_file(full, rel)
                 all_findings.extend(findings)
                 all_env_vars.update(envs)
+        if len(py_files) >= MAX_PY_FILES:
+            break
 
     print(json.dumps({
         "python_files": py_files,

@@ -92,13 +92,21 @@ export function TestVerificationPage() {
     setRunningId(testRow.id);
     setError('');
     try {
-      const res = await apiClient.post<{ test: GeneratedTestRow; execution: { passed: boolean } }>(
-        `/tests/${testRow.id}/run`
-      );
+      const res = await apiClient.post<{
+        test: GeneratedTestRow;
+        execution: { passed: boolean; executed?: boolean; output?: string };
+      }>(`/tests/${testRow.id}/run`);
+      const executed = res.data.execution.executed !== false;
       pushToast({
-        title: res.data.execution.passed ? 'Test Suite Passed' : 'Test Suite Failed',
-        message: `${testRow.test_file_path} executed in isolated sandbox.`,
-        variant: res.data.execution.passed ? 'success' : 'error',
+        title: !executed
+          ? 'Sandbox Execution Disabled'
+          : res.data.execution.passed
+          ? 'Test Suite Passed'
+          : 'Test Suite Failed',
+        message: !executed
+          ? res.data.execution.output || 'Run generated tests inside an isolated container or CI environment.'
+          : `${testRow.test_file_path} executed in sandbox.`,
+        variant: !executed ? 'info' : res.data.execution.passed ? 'success' : 'error',
       });
       await loadData(testRow.id);
     } catch (err) {

@@ -42,13 +42,32 @@ def run_isolated_command(
     if not workspace.is_dir():
         raise ValueError("Workspace directory does not exist")
 
-    # Validate Python target paths for syntax-check commands.
-    if (
+    # Only syntax-check commands are safe on the host server without container isolation.
+    is_py_compile = (
         len(cmd) >= 4
         and cmd[0] in {"python", "python3"}
         and cmd[1:3] == ["-m", "py_compile"]
-    ):
-        target = Path(cmd[3])
+    )
+    is_test_exec = (
+        prefix3 in {("python3", "-m", "unittest"), ("python", "-m", "unittest")}
+        or cmd[0] == "pytest"
+    )
+    if is_test_exec and os.environ.get("DEPLOYMIND_ENABLE_LOCAL_TEST_EXECUTION") != "true":
+        return {
+            "command": " ".join(cmd),
+            "passed": False,
+            "executed": False,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "Untrusted repository test execution is disabled without an isolated container/microVM sandbox.",
+        }
+
+    # Validate target paths for syntax-check commands and reject flag injection.
+    if is_py_compile:
+        target_raw = cmd[3]
+        if target_raw.startswith("-"):
+            raise ValueError("Invalid target filename")
+        target = Path(target_raw)
 
         if target.is_absolute() or ".." in target.parts:
             raise ValueError("Path traversal is not allowed")
@@ -60,6 +79,10 @@ def run_isolated_command(
 
         if not resolved_target.is_file():
             raise ValueError("Target file does not exist")
+
+    for arg in cmd[3:]:
+        if arg.startswith("-") and arg not in {"-s", "-p", "-v"}:
+            raise ValueError("Unexpected flag in sandbox command")
 
     # Use a minimal environment.
     env = {

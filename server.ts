@@ -13,7 +13,7 @@ import {
   pruneExpiredSessions,
   verifyBearerToken,
 } from './server/security/auth.ts';
-import { isPersistentEncryptionConfigured } from './server/security/guardrails.ts';
+import { getAllowedOrigins, isPersistentEncryptionConfigured } from './server/security/guardrails.ts';
 
 export async function createServer() {
   initializeDatabase();
@@ -27,14 +27,9 @@ export async function createServer() {
 
   const app = express();
 
-  // CORS configuration
-  const allowedOrigins = [
-    process.env.FRONTEND_URL,
-    'http://localhost:3000',
-    'http://localhost:5173',
-  ].filter((origin): origin is string => Boolean(origin));
-
+  // CORS configuration (shared allowlist with CSRF and WebSocket checks)
   app.use((req, res, next) => {
+    const allowedOrigins = getAllowedOrigins();
     const origin = req.headers.origin;
 
     if (origin && allowedOrigins.includes(origin)) {
@@ -46,9 +41,9 @@ export async function createServer() {
         'GET, POST, PUT, PATCH, DELETE, OPTIONS'
       );
       res.setHeader(
-  'Access-Control-Allow-Headers',
-  'Content-Type, Authorization, X-CSRF-Token'
-);
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-CSRF-Token'
+      );
     }
 
     if (req.method === 'OPTIONS') {
@@ -137,8 +132,15 @@ export async function createServer() {
         return;
       }
 
-      res.status(errObj.status || 500).json({
-        error: errObj.message || 'Internal server error',
+      const status = errObj.status && errObj.status >= 400 && errObj.status < 600 ? errObj.status : 500;
+      if (status >= 500) {
+        console.error('[DeployMind] Unhandled server error:', errObj.message || err);
+        res.status(status).json({ error: 'Internal server error' });
+        return;
+      }
+
+      res.status(status).json({
+        error: errObj.message || 'Request failed',
       });
     }
   );
@@ -180,19 +182,14 @@ export async function createServer() {
     const originHeader = request.headers.origin;
     const hostHeader = request.headers.host;
 
-    if (originHeader && hostHeader) {
+    if (originHeader) {
       try {
         const originUrl = new URL(originHeader);
+        const allowedOrigins = getAllowedOrigins();
+        const matchesHost = Boolean(hostHeader && originUrl.host === hostHeader);
+        const matchesAllowlist = allowedOrigins.includes(originUrl.origin);
 
-        const appHost =
-          process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL'
-            ? new URL(process.env.APP_URL).host
-            : null;
-
-        if (
-          originUrl.host !== hostHeader &&
-          (!appHost || originUrl.host !== appHost)
-        ) {
+        if (!matchesHost && !matchesAllowlist) {
           socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
           socket.destroy();
           return;

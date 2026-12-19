@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { generateStructuredAI, type LLMConfig } from '../ai/llmProvider.ts';
+import { isLocalTestExecutionAllowed } from '../execution/sandbox.ts';
 import { redactSecrets, resolveSafePath, sanitizeForLLM } from '../security/guardrails.ts';
 
 const execFileAsync = promisify(execFile);
@@ -172,8 +173,14 @@ export async function runCodeReviewAgent(
         }
       }
 
-      // Loose equality == in JS/TS
-      if (/\.(js|jsx|ts|tsx|mjs|cjs)$/.test(rel) && /[^!=]==[^=]/.test(trimmed) && !trimmed.startsWith('//')) {
+      // Loose equality == in JS/TS (skip comment lines)
+      if (
+        /\.(js|jsx|ts|tsx|mjs|cjs)$/.test(rel) &&
+        /[^!=]==[^=]/.test(trimmed) &&
+        !trimmed.startsWith('//') &&
+        !trimmed.startsWith('*') &&
+        !trimmed.startsWith('/*')
+      ) {
         findings.push({
           filePath: rel,
           lineNumber: idx + 1,
@@ -223,7 +230,9 @@ export async function runCodeReviewAgent(
   let providerUsed = 'deterministic-rules';
   if (files.length > 0 && llmConfig.provider !== 'ollama') {
     const sampleFile = files[0];
-    const sampleText = fs.readFileSync(path.join(workspacePath, sampleFile), 'utf8');
+    const sampleAbs = path.join(workspacePath, sampleFile);
+    const sampleStat = fs.existsSync(sampleAbs) ? fs.statSync(sampleAbs) : null;
+    const sampleText = sampleStat && sampleStat.size <= 512 * 1024 ? fs.readFileSync(sampleAbs, 'utf8') : '';
     const aiCheck = await generateStructuredAI<{ findings: CodeReviewFinding[] }>({
       systemPrompt:
         'You are a principal code reviewer. Only cite exact file paths and line numbers present in the supplied file. Respond with JSON.',
@@ -533,20 +542,31 @@ export async function generateTestsForWorkspace(
 }
 
 /**
- * Safely materializes and executes a generated test inside the isolated workspace
- * using shell: false and strict binary allowlists.
+ * Materializes a generated test file and executes it ONLY when local test execution
+ * is explicitly opted in outside production. Never runs untrusted code on production hosts.
  */
 export async function runGeneratedTestInSandbox(opts: {
   workspacePath: string;
   testFilePath: string;
   testFramework: string;
   testCode: string;
-}): Promise<{ passed: boolean; output: string; durationMs: number }> {
+}): Promise<{ passed: boolean; executed: boolean; output: string; durationMs: number }> {
+  if (!isLocalTestExecutionAllowed()) {
+    return {
+      passed: false,
+      executed: false,
+      output:
+        'Test execution disabled: no isolated container/microVM sandbox is configured on this server. Export the generated test file and run it inside an isolated container or CI environment.',
+      durationMs: 0,
+    };
+  }
+
   const safePath = resolveSafePath(opts.workspacePath, opts.testFilePath);
   fs.mkdirSync(path.dirname(safePath), { recursive: true });
   fs.writeFileSync(safePath, opts.testCode, 'utf8');
 
   const start = Date.now();
+  const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
   const sanitizedEnv = {
     PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
     HOME: opts.workspacePath,
@@ -555,14 +575,16 @@ export async function runGeneratedTestInSandbox(opts: {
 
   try {
     if (opts.testFramework === 'unittest' || opts.testFilePath.endsWith('.py')) {
-      const { stdout, stderr } = await execFileAsync('python3', ['-m', 'unittest', opts.testFilePath], {
+      const { stdout, stderr } = await execFileAsync(pythonBin, ['-m', 'unittest', opts.testFilePath], {
         cwd: opts.workspacePath,
         timeout: 15000,
         maxBuffer: 512 * 1024,
         env: sanitizedEnv,
+        shell: false,
       });
       return {
         passed: true,
+        executed: true,
         output: redactSecrets([stdout, stderr].filter(Boolean).join('\n') || 'Python unittest passed'),
         durationMs: Date.now() - start,
       };
@@ -573,9 +595,11 @@ export async function runGeneratedTestInSandbox(opts: {
       timeout: 15000,
       maxBuffer: 512 * 1024,
       env: sanitizedEnv,
+      shell: false,
     });
     return {
       passed: true,
+      executed: true,
       output: redactSecrets([stdout, stderr].filter(Boolean).join('\n') || 'Node test passed'),
       durationMs: Date.now() - start,
     };
@@ -583,6 +607,7 @@ export async function runGeneratedTestInSandbox(opts: {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     return {
       passed: false,
+      executed: true,
       output: redactSecrets([e.stdout, e.stderr, e.message].filter(Boolean).join('\n')),
       durationMs: Date.now() - start,
     };

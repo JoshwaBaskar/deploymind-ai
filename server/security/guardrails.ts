@@ -6,8 +6,12 @@ import path from 'node:path';
 // Secret redaction patterns — applied before storing logs or sending context to LLMs
 const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/ghp_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_TOKEN]'],
-  [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
   [/gho_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_OAUTH]'],
+  [/ghs_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_APP_TOKEN]'],
+  [/ghu_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_USER_TOKEN]'],
+  [/ghr_[A-Za-z0-9]{20,}/g, '[REDACTED_GITHUB_REFRESH_TOKEN]'],
+  [/github_pat_[A-Za-z0-9_]{20,}/g, '[REDACTED_GITHUB_PAT]'],
+  [/xox[baprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED_SLACK_TOKEN]'],
   [/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_GOOGLE_API_KEY]'],
   [/sk-[A-Za-z0-9_-]{20,}/g, '[REDACTED_API_KEY]'],
   [/AKIA[0-9A-Z]{16}/g, '[REDACTED_AWS_ACCESS_KEY]'],
@@ -42,6 +46,9 @@ export function sanitizeForLLM(untrustedText: string, sourceLabel: string, maxCh
  * Confines all filesystem path resolutions strictly inside baseDir.
  */
 export function resolveSafePath(baseDir: string, relativeTarget: string): string {
+  if (typeof relativeTarget !== 'string' || relativeTarget.includes('\0')) {
+    throw new Error('Path traversal blocked: invalid null byte in target path');
+  }
   const resolvedBase = path.resolve(baseDir);
   const cleanedTarget = relativeTarget.replace(/^[/\\]+/, '');
   const resolvedTarget = path.resolve(resolvedBase, cleanedTarget);
@@ -61,12 +68,38 @@ export function isPersistentEncryptionConfigured(): boolean {
   return envKey.length >= 16;
 }
 
-function getEncryptionKey(): Buffer {
+export function getEncryptionKey(): Buffer {
   const envKey = process.env.DEPLOYMIND_ENCRYPTION_KEY || process.env.SESSION_SECRET;
   if (envKey && envKey.length >= 16) {
     return crypto.createHash('sha256').update(envKey).digest();
   }
   return EPHEMERAL_ENCRYPTION_KEY;
+}
+
+/**
+ * Shared allowed-origins helper for CORS, WebSocket Origin validation, and CSRF origin checks.
+ */
+export function getAllowedOrigins(): string[] {
+  const configuredOrigins = [
+    process.env.FRONTEND_URL,
+    process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL' ? process.env.APP_URL : undefined,
+    ...(process.env.DEPLOYMIND_ALLOWED_ORIGINS || '').split(','),
+  ];
+
+  const normalized = configuredOrigins
+    .concat(['http://localhost:3000', 'http://localhost:5173'])
+    .map((value) => {
+      const trimmed = value?.trim().replace(/\/+$/, '');
+      if (!trimmed) return null;
+      try {
+        return new URL(trimmed).origin;
+      } catch {
+        return null;
+      }
+    })
+    .filter((value): value is string => Boolean(value));
+
+  return [...new Set(normalized)];
 }
 
 export function encryptSecret(plaintext: string): string {

@@ -21,7 +21,7 @@ def analyze_workspace(workspace_path: Path) -> Dict[str, Any]:
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
         for fname in filenames:
             full = Path(dirpath) / fname
-            rel = str(full.relative_to(workspace_path))
+            rel = full.relative_to(workspace_path).as_posix()
             files.append(rel)
             ext = full.suffix.lower()
             if ext == ".py":
@@ -93,6 +93,18 @@ def _scan_python(full_path: Path, rel_path: str, findings: List[Dict[str, Any]],
         return
 
     for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"getenv", "get"} and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id == "os":
+                        env_vars.add(arg0.value)
+                    elif isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "environ":
+                        env_vars.add(arg0.value)
+        if isinstance(node, ast.Subscript):
+            if isinstance(node.value, ast.Attribute) and node.value.attr == "environ":
+                if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                    env_vars.add(node.slice.value)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"eval", "exec"}:
             findings.append({
                 "issue_code": f"PY-SEC-EVAL-{node.lineno}",

@@ -154,13 +154,24 @@ export function CodeRepairsPage() {
         branchName: string;
         commitSha: string | null;
         allPassed: boolean;
+        status?: string;
+        verificationResults?: Array<{ exit_code: number; passed: number; notes?: string }>;
       }>(`/repairs/${selected.id}/approve`);
+      const wasSkipped =
+        res.data.status === 'unverified' ||
+        (res.data.verificationResults || []).some((v) => v.exit_code === -1 && v.passed === 0);
       pushToast({
-        title: res.data.allPassed ? 'Repair Verified on Isolated Branch' : 'Verification Detected Regression',
+        title: res.data.allPassed
+          ? 'Repair Verified on Isolated Branch'
+          : wasSkipped
+          ? 'Verification Not Executed'
+          : 'Verification Detected Failure',
         message: res.data.allPassed
           ? `Committed to ${res.data.branchName}${res.data.commitSha ? ` (${res.data.commitSha})` : ''} and all checks passed.`
+          : wasSkipped
+          ? 'Untrusted test execution is disabled without an isolated container sandbox. Patch remains unverified on branch.'
           : 'Verification checks failed; workspace changes were safely rolled back.',
-        variant: res.data.allPassed ? 'success' : 'error',
+        variant: res.data.allPassed ? 'success' : wasSkipped ? 'info' : 'error',
       });
       await loadList(selected.id);
     } catch (err) {

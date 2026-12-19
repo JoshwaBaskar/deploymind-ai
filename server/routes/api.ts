@@ -11,6 +11,8 @@ import {
 import { checkLLMHealth, getDefaultLLMConfig, type LLMConfig } from '../ai/llmProvider.ts';
 import { db, workspaceRoot } from '../db/database.ts';
 import {
+  ArchiveLimitError,
+  GitHubApiError,
   createInstallationAccessToken,
   createGitHubRepairPullRequest,
   downloadGitHubArchiveToWorkspace,
@@ -25,6 +27,7 @@ import {
   listUserAppInstallations,
   listUserOAuthRepositories,
   revokeGitHubOAuthGrant,
+  validateBranchName,
   verifyGitHubWebhookSignature,
 } from '../github/githubClient.ts';
 import {
@@ -32,6 +35,8 @@ import {
   consumeGitHubOAuthState,
   createGitHubOAuthState,
   getGitHubCallbackUri,
+  getOAuthStateCookieOptions,
+  isSecureRequest,
   parseCookies,
   renderGitHubCallbackHtml,
 } from '../oauthHelpers.ts';
@@ -62,13 +67,16 @@ import { registerPlatformRoutes } from './platformRoutes.ts';
 
 const SESSION_COOKIE_NAME = 'deploymind_session';
 
-const SESSION_COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
-  sameSite: process.env.NODE_ENV === 'production' ? 'none' as const : 'lax' as const,
-  path: '/',
-  maxAge: 7 * 24 * 60 * 60 * 1000,
-};
+function getSessionCookieOptions(req: Request) {
+  const secure = isSecureRequest(req);
+  return {
+    httpOnly: true,
+    secure,
+    sameSite: secure ? ('none' as const) : ('lax' as const),
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  };
+}
 
 
 const upload = multer({
@@ -88,9 +96,20 @@ function parsePositiveIntId(raw: unknown): number | null {
 }
 
 const authRateBuckets = new Map<string, number[]>();
+const MAX_RATE_BUCKETS = 5000;
 
 function isAuthRateLimited(key: string, maxRequests: number, windowMs = 60_000): boolean {
   const now = Date.now();
+  if (authRateBuckets.size > MAX_RATE_BUCKETS) {
+    for (const [k, timestamps] of authRateBuckets.entries()) {
+      const fresh = timestamps.filter((ts) => now - ts < windowMs);
+      if (fresh.length === 0) {
+        authRateBuckets.delete(k);
+      } else {
+        authRateBuckets.set(k, fresh);
+      }
+    }
+  }
   const prev = (authRateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
   if (prev.length >= maxRequests) {
     authRateBuckets.set(key, prev);
@@ -206,11 +225,12 @@ export function createApiRouter(): express.Router {
     const userId = Number(inserted.lastInsertRowid);
 
     const { token, expiresAt } = createSessionForUser(userId);
+    const csrfToken = createCsrfToken(token);
 
     res.cookie(
       SESSION_COOKIE_NAME,
       token,
-      SESSION_COOKIE_OPTIONS
+      getSessionCookieOptions(req)
     );
 
     recordAuditLog(
@@ -232,10 +252,11 @@ export function createApiRouter(): express.Router {
       )
       .get(userId);
 
-    res.status(201).json({ token, expiresAt, user });
+    res.status(201).json({ token, csrfToken, expiresAt, user });
   } catch (err) {
+    console.error('[DeployMind] Register error:', err instanceof Error ? err.message : err);
     res.status(500).json({
-      error: err instanceof Error ? err.message : 'Registration failed',
+      error: 'Registration failed',
     });
   }
 });
@@ -276,11 +297,13 @@ export function createApiRouter(): express.Router {
     }
 
     const { token, expiresAt } = createSessionForUser(userRow.id);
-    res.cookie(SESSION_COOKIE_NAME, token, SESSION_COOKIE_OPTIONS);
+    const csrfToken = createCsrfToken(token);
+    res.cookie(SESSION_COOKIE_NAME, token, getSessionCookieOptions(req));
     recordAuditLog(userRow.id, 'auth.login', 'user', userRow.id, { email: normEmail }, req.ip);
 
     res.json({
       token,
+      csrfToken,
       expiresAt,
       user: {
         id: userRow.id,
@@ -304,11 +327,11 @@ export function createApiRouter(): express.Router {
         ).run(req.sessionTokenHash);
       }
 
+      const secure = isSecureRequest(req);
       res.clearCookie(SESSION_COOKIE_NAME, {
         httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        sameSite:
-          process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+        secure,
+        sameSite: secure ? 'none' : 'lax',
         path: '/',
       });
 
@@ -683,6 +706,7 @@ export function createApiRouter(): express.Router {
             if (!rel || rel.includes('\0') || rel.startsWith('__MACOSX/')) continue;
             const dest = resolveSafePath(projDir, rel);
             const dataBuf = entry.getData();
+            if (dataBuf.length > MAX_ENTRY_BYTES) continue;
             totalUncompressedBytes += dataBuf.length;
             if (totalUncompressedBytes > MAX_TOTAL_BYTES) {
               throw new Error('ZIP archive uncompressed size exceeds 50 MB workspace limit');
@@ -856,8 +880,10 @@ export function createApiRouter(): express.Router {
       return;
     }
     db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-    if (project.workspace_path && project.workspace_path.startsWith(workspaceRoot)) {
-      fs.rmSync(project.workspace_path, { recursive: true, force: true });
+    const resolvedRoot = path.resolve(workspaceRoot);
+    const resolvedWorkspace = project.workspace_path ? path.resolve(project.workspace_path) : '';
+    if (resolvedWorkspace && resolvedWorkspace.startsWith(resolvedRoot + path.sep)) {
+      fs.rmSync(resolvedWorkspace, { recursive: true, force: true });
     }
     recordAuditLog(req.user!.id, 'project.delete', 'project', projectId, { name: project.name }, req.ip);
     res.json({ ok: true });
@@ -1157,7 +1183,15 @@ export function createApiRouter(): express.Router {
       recordAuditLog(userId, 'github.create_pr', 'repair', repairId, pr, req.ip);
       res.json(pr);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'PR creation failed' });
+      if (err instanceof GitHubApiError) {
+        if (err.isRateLimit && err.retryAfterSeconds !== null) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        res.status(err.status === 429 ? 429 : 502).json({ error: redactSecrets(err.message) });
+        return;
+      }
+      console.error('[DeployMind] Create PR error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'PR creation failed' });
     }
   });
 
@@ -1272,13 +1306,7 @@ export function createApiRouter(): express.Router {
         return;
       }
       const { state, nonce } = createGitHubOAuthState(req.user!.id, 'install');
-      res.cookie(GITHUB_STATE_COOKIE_NAME, nonce, {
-        httpOnly: true,
-        secure: true,
-        sameSite: 'none',
-        path: '/api/github/callback',
-        maxAge: 10 * 60 * 1000,
-      });
+      res.cookie(GITHUB_STATE_COOKIE_NAME, nonce, getOAuthStateCookieOptions(req));
       const installUrl = `https://github.com/apps/${encodeURIComponent(cfg.appSlug)}/installations/new?state=${encodeURIComponent(state)}`;
       res.json({ url: installUrl, mode: 'install', callbackUrl, configStatus: status });
       return;
@@ -1294,13 +1322,7 @@ export function createApiRouter(): express.Router {
     }
 
     const { state, nonce } = createGitHubOAuthState(req.user!.id, 'oauth');
-    res.cookie(GITHUB_STATE_COOKIE_NAME, nonce, {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-      path: '/api/github/callback',
-      maxAge: 10 * 60 * 1000,
-    });
+    res.cookie(GITHUB_STATE_COOKIE_NAME, nonce, getOAuthStateCookieOptions(req));
 
     const params = new URLSearchParams({
       client_id: cfg.clientId,
@@ -1319,15 +1341,17 @@ export function createApiRouter(): express.Router {
     const errorParam = typeof req.query.error === 'string' ? req.query.error : undefined;
     const code = typeof req.query.code === 'string' ? req.query.code : undefined;
     const state = typeof req.query.state === 'string' ? req.query.state : undefined;
-    const installationIdRaw = typeof req.query.installation_id === 'string' ? Number(req.query.installation_id) : null;
+    const installationIdRaw =
+      typeof req.query.installation_id === 'string' ? parsePositiveIntId(req.query.installation_id) : null;
 
     const cookies = parseCookies(req.headers.cookie);
     const stateNonce = cookies[GITHUB_STATE_COOKIE_NAME];
 
+    const stateCookieOpts = getOAuthStateCookieOptions(req);
     res.clearCookie(GITHUB_STATE_COOKIE_NAME, {
       httpOnly: true,
-      secure: true,
-      sameSite: 'none',
+      secure: stateCookieOpts.secure,
+      sameSite: stateCookieOpts.sameSite,
       path: '/api/github/callback',
     });
 
@@ -1381,8 +1405,60 @@ export function createApiRouter(): express.Router {
       const cfg = getGitHubAppConfig();
       const hasAppCreds = Boolean(cfg.appId && cfg.privateKey);
 
-      // Link explicit installation_id from GitHub setup callback
-      if (installationIdRaw && Number.isFinite(installationIdRaw) && hasAppCreds) {
+      // Discover installations explicitly authorized for THIS GitHub user via their user token.
+      let verifiedInstallationIds = new Set<number>();
+      if (userToken && hasAppCreds) {
+        const installations = await listUserAppInstallations(userToken).catch(() => []);
+        verifiedInstallationIds = new Set(installations.map((inst) => inst.id));
+        for (const inst of installations) {
+          db.prepare(
+            `INSERT INTO github_installations
+              (user_id, connection_id, installation_id, account_login, account_type, account_avatar_url,
+               repository_selection, permissions_json, status, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+             ON CONFLICT(user_id, installation_id) DO UPDATE SET
+               connection_id = COALESCE(excluded.connection_id, github_installations.connection_id),
+               account_login = excluded.account_login,
+               repository_selection = excluded.repository_selection,
+               permissions_json = excluded.permissions_json,
+               status = excluded.status,
+               updated_at = datetime('now')`
+          ).run(
+            userId,
+            connectionId,
+            inst.id,
+            inst.account.login,
+            inst.account.type,
+            inst.account.avatar_url,
+            inst.repository_selection,
+            JSON.stringify(inst.permissions || {}),
+            inst.suspended_at ? 'suspended' : 'active'
+          );
+        }
+      }
+
+      // Link explicit installation_id ONLY if verified to belong to this authenticated GitHub user.
+      if (installationIdRaw && hasAppCreds) {
+        if (!userToken || !verifiedInstallationIds.has(installationIdRaw)) {
+          recordAuditLog(
+            userId,
+            'github.oauth_callback.rejected_installation',
+            'github_installation',
+            installationIdRaw,
+            { reason: 'installation_not_authorized_for_user' },
+            req.ip
+          );
+          res
+            .status(403)
+            .type('html')
+            .send(
+              renderGitHubCallbackHtml(
+                false,
+                'GitHub installation is not authorized for the connected GitHub account. Re-authorize via Connect GitHub first.'
+              )
+            );
+          return;
+        }
         const meta = await getInstallationMetadata(installationIdRaw);
         db.prepare(
           `INSERT INTO github_installations
@@ -1411,34 +1487,7 @@ export function createApiRouter(): express.Router {
         );
       }
 
-      // Discover any existing installations authorized for this user via OAuth token
       if (userToken && hasAppCreds) {
-        const installations = await listUserAppInstallations(userToken).catch(() => []);
-        for (const inst of installations) {
-          db.prepare(
-            `INSERT INTO github_installations
-              (user_id, connection_id, installation_id, account_login, account_type, account_avatar_url,
-               repository_selection, permissions_json, status, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-             ON CONFLICT(user_id, installation_id) DO UPDATE SET
-               connection_id = COALESCE(excluded.connection_id, github_installations.connection_id),
-               account_login = excluded.account_login,
-               repository_selection = excluded.repository_selection,
-               permissions_json = excluded.permissions_json,
-               status = excluded.status,
-               updated_at = datetime('now')`
-          ).run(
-            userId,
-            connectionId,
-            inst.id,
-            inst.account.login,
-            inst.account.type,
-            inst.account.avatar_url,
-            inst.repository_selection,
-            JSON.stringify(inst.permissions || {}),
-            inst.suspended_at ? 'suspended' : 'active'
-          );
-        }
         await syncRepositoriesForUser(userId);
       }
 
@@ -1453,7 +1502,7 @@ export function createApiRouter(): express.Router {
 
       res.type('html').send(renderGitHubCallbackHtml(true, 'GitHub connected successfully'));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'GitHub callback processing failed';
+      const msg = redactSecrets(err instanceof Error ? err.message : 'GitHub callback processing failed');
       res.status(500).type('html').send(renderGitHubCallbackHtml(false, msg));
     }
   });
@@ -1589,11 +1638,19 @@ export function createApiRouter(): express.Router {
                VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
                ON CONFLICT(user_id, github_repo_id) DO UPDATE SET
                  full_name = excluded.full_name,
+                 name = excluded.name,
+                 owner_login = excluded.owner_login,
+                 private = excluded.private,
                  default_branch = excluded.default_branch,
+                 html_url = excluded.html_url,
+                 description = excluded.description,
+                 language = excluded.language,
                  last_synced_at = datetime('now'),
                  updated_at = datetime('now')`
             );
+            const seenOAuthIds = new Set<number>();
             for (const r of oauthRepos) {
+              seenOAuthIds.add(r.id);
               upsert.run(
                 userId,
                 r.id,
@@ -1606,6 +1663,14 @@ export function createApiRouter(): express.Router {
                 r.description || '',
                 r.language || ''
               );
+            }
+            const existingOAuth = db
+              .prepare('SELECT id, github_repo_id FROM github_repositories WHERE user_id = ? AND installation_id = 0')
+              .all(userId) as Array<{ id: number; github_repo_id: number }>;
+            for (const ex of existingOAuth) {
+              if (!seenOAuthIds.has(ex.github_repo_id)) {
+                db.prepare('DELETE FROM github_repositories WHERE id = ? AND user_id = ?').run(ex.id, userId);
+              }
             }
           }
         }
@@ -1624,7 +1689,14 @@ export function createApiRouter(): express.Router {
 
       res.json({ repositories });
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to list authorized repositories' });
+      if (err instanceof GitHubApiError && err.isRateLimit) {
+        if (err.retryAfterSeconds !== null) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        res.status(429).json({ error: redactSecrets(err.message) });
+        return;
+      }
+      res.status(502).json({ error: redactSecrets(err instanceof Error ? err.message : 'Failed to list authorized repositories') });
     }
   });
 
@@ -1705,7 +1777,14 @@ export function createApiRouter(): express.Router {
         return;
       }
 
-      const branch = String((req.body as { branch?: string })?.branch || repo.default_branch || 'main');
+      let branch: string;
+      try {
+        branch = validateBranchName(String((req.body as { branch?: string })?.branch || repo.default_branch || 'main'));
+      } catch (branchErr) {
+        res.status(400).json({ error: branchErr instanceof Error ? branchErr.message : 'Invalid branch name' });
+        return;
+      }
+
       const token = await resolveRepoAccessToken(userId, repo.installation_id);
 
       let projectId = repo.linked_project_id;
@@ -1717,7 +1796,6 @@ export function createApiRouter(): express.Router {
           .get(projectId, userId) as { id: number; workspace_path: string } | undefined;
         if (existingProj) {
           projDir = existingProj.workspace_path;
-          fs.rmSync(projDir, { recursive: true, force: true });
         } else {
           projectId = null;
           projDir = path.join(workspaceRoot, `user_${userId}`, `gh_${repo.id}_${Date.now()}`);
@@ -1726,6 +1804,7 @@ export function createApiRouter(): express.Router {
         projDir = path.join(workspaceRoot, `user_${userId}`, `gh_${repo.id}_${Date.now()}`);
       }
 
+      // Download into temp staging and swap only on success so existing workspaces are preserved on error.
       const fileCount = await downloadGitHubArchiveToWorkspace(token, repo.full_name, branch, projDir);
 
       if (!projectId) {
@@ -1759,6 +1838,9 @@ export function createApiRouter(): express.Router {
           branch,
           projectId
         );
+        db.prepare(
+          `UPDATE repository_configurations SET default_branch = ?, updated_at = datetime('now') WHERE project_id = ?`
+        ).run(branch, projectId);
       }
 
       recordAuditLog(userId, 'github.analyze_repo', 'github_repository', repo.id, {
@@ -1771,7 +1853,20 @@ export function createApiRouter(): express.Router {
       const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
       res.status(201).json({ project, taskId, importedFiles: fileCount, repositoryId: repo.id });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Repository analysis failed' });
+      if (err instanceof ArchiveLimitError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      if (err instanceof GitHubApiError) {
+        if (err.isRateLimit && err.retryAfterSeconds !== null) {
+          res.setHeader('Retry-After', String(err.retryAfterSeconds));
+        }
+        const status = err.status === 429 ? 429 : err.status === 404 ? 404 : 502;
+        res.status(status).json({ error: redactSecrets(err.message) });
+        return;
+      }
+      console.error('[DeployMind] Repository analyze error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Repository analysis failed' });
     }
   });
 
@@ -2246,10 +2341,16 @@ export function createApiRouter(): express.Router {
       req.user!.role === 'admin'
         ? db.prepare('SELECT * FROM audit_logs WHERE user_id = ? OR user_id IS NULL ORDER BY id DESC LIMIT 200').all(req.user!.id)
         : db.prepare('SELECT * FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT 200').all(req.user!.id);
+    const localTestExecEnabled =
+      process.env.NODE_ENV !== 'production' && process.env.DEPLOYMIND_ENABLE_LOCAL_TEST_EXECUTION === 'true';
     res.json({
       logs,
       guardrails: {
-        sandboxCommandAllowlist: ['python3 -m py_compile', 'python3 -m unittest', 'node --check', 'node --test', 'git'],
+        sandboxCommandAllowlist: localTestExecEnabled
+          ? ['python -m py_compile', 'node --check', 'git', 'python -m unittest (local opt-in)', 'node --test (local opt-in)']
+          : ['python -m py_compile', 'node --check', 'git'],
+        sandboxExecutionMode: localTestExecEnabled ? 'local-opt-in-non-containerized' : 'static-analysis-only',
+        untrustedCodeExecutionDisabled: !localTestExecEnabled,
         shellExecutionDisabled: true,
         secretRedactionEnabled: true,
         promptInjectionDelimiting: true,

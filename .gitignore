@@ -20,3 +20,4 @@ __pycache__/
 !.env.example
 
 node-test-results.txt
+original-auth.txt
