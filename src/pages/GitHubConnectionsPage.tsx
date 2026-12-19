@@ -101,54 +101,52 @@ export function GitHubConnectionsPage() {
   }, [loadAll]);
 
   
-useEffect(() => {
-  const handleMessage = (event: MessageEvent) => {
-    // Only accept messages from the deployed Render backend.
-    if (event.origin !== 'https://deploymind-ai.onrender.com') {
-      return;
-    }
 
-    // Only accept messages from the popup opened by this page.
-    if (!popupRef.current || event.source !== popupRef.current) {
-      return;
-    }
 
-    // Validate the message provider.
-    if (event.data?.provider !== 'github') {
-      return;
-    }
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      // Accept messages only from the Vercel callback.
+      if (event.origin !== 'https://deploymind-ai.vercel.app') {
+        return;
+      }
 
-    if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+      // Accept messages only from the popup opened by this page.
+      if (!popupRef.current || event.source !== popupRef.current) {
+        return;
+      }
+
+      if (event.data?.provider !== 'github') {
+        return;
+      }
+
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingMode(null);
+        setError('');
+
+        pushToast({
+          title: 'GitHub connected',
+          message: 'Authorization verified and repositories synchronized.',
+          variant: 'success',
+        });
+
+        loadAll(true);
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        stopPolling();
+        popupRef.current = null;
+        setConnectingMode(null);
+        setError(event.data.error || 'GitHub authorization failed.');
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
       stopPolling();
-      popupRef.current = null;
-      setConnectingMode(null);
-      setError('');
-
-      pushToast({
-        title: 'GitHub connected',
-        message: 'Authorization verified and repositories synchronized.',
-        variant: 'success',
-      });
-
-      loadAll(true);
-    } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
-      stopPolling();
-      popupRef.current = null;
-      setConnectingMode(null);
-      setError(
-        event.data.error || 'GitHub authorization failed.'
-      );
-    }
-  };
-
-  window.addEventListener('message', handleMessage);
-
-  return () => {
-    window.removeEventListener('message', handleMessage);
-    stopPolling();
-  };
-}, [loadAll, pushToast, stopPolling]);
-
+    };
+  }, [loadAll, pushToast, stopPolling]);
 
   const startGitHubFlow = async (mode: 'oauth' | 'install') => {
     setError('');

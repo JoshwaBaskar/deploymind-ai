@@ -28,7 +28,11 @@ export function getAppUrl(): string {
 }
 
 export function getGitHubCallbackUri(): string {
-  return `${getAppUrl()}/api/github/callback`;
+  const frontendUrl = (
+    process.env.FRONTEND_URL || 'https://deploymind-ai.vercel.app'
+  ).replace(/\/+$/, '');
+
+  return `${frontendUrl}/api/github/callback`;
 }
 
 function sha256Hex(value: string): string {
