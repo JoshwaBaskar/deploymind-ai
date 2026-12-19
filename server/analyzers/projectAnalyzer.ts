@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import ts from 'typescript';
 import { redactSecrets } from '../security/guardrails.ts';
 
 const execFileAsync = promisify(execFile);
@@ -198,7 +199,122 @@ function synthesizeFallbackFix(
     confidence: 75,
   };
 }
+function analyzeTypeScriptDiagnostics(
+  workspacePath: string,
+  files: string[]
+): DetectedFinding[] {
+  const findings: DetectedFinding[] = [];
 
+  const tsFiles = files.filter((file) =>
+    /\.(ts|tsx)$/.test(file) &&
+    !file.endsWith('.d.ts')
+  );
+
+  if (tsFiles.length === 0) {
+    return findings;
+  }
+
+  const compilerOptions: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ES2020,
+    module: ts.ModuleKind.CommonJS,
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    esModuleInterop: true,
+    allowSyntheticDefaultImports: true,
+    jsx: ts.JsxEmit.ReactJSX,
+    types: [],
+  };
+
+  const normalizedFiles = tsFiles.map((file) =>
+    path.resolve(workspacePath, file)
+  );
+
+  const rootNames = normalizedFiles.filter((file) =>
+    fs.existsSync(file)
+  );
+
+  try {
+    const host = ts.createCompilerHost(compilerOptions);
+    host.getCurrentDirectory = () => workspacePath;
+
+    const program = ts.createProgram({
+      rootNames,
+      options: compilerOptions,
+      host,
+    });
+
+    const diagnostics = ts.getPreEmitDiagnostics(program);
+
+    for (const diagnostic of diagnostics) {
+      if (!diagnostic.file || diagnostic.start === undefined) {
+        continue;
+      }
+
+      const filePath = path.relative(
+        workspacePath,
+        diagnostic.file.fileName
+      ).replace(/\\/g, '/');
+
+      if (!normalizedFiles.includes(path.resolve(diagnostic.file.fileName))) {
+        continue;
+      }
+
+      const position = diagnostic.file.getLineAndCharacterOfPosition(
+        diagnostic.start
+      );
+
+      const lineNumber = position.line + 1;
+
+      const message = redactSecrets(
+        ts.flattenDiagnosticMessageText(
+          diagnostic.messageText,
+          ' '
+        )
+      );
+
+      const sourceLines = diagnostic.file.text.split(/\r?\n/);
+      const codeSnippet = redactSecrets(
+        sourceLines[position.line] || ''
+      );
+
+      const diagnosticCode = diagnostic.code;
+      const ruleId = `ts-compiler-${diagnosticCode}`;
+
+      const severity: DetectedFinding['severity'] =
+        diagnostic.category === ts.DiagnosticCategory.Error
+          ? 'High'
+          : 'Medium';
+
+      const synth = synthesizeFallbackFix(
+        'ts-compiler-error',
+        filePath,
+        diagnostic.file.text,
+        message
+      );
+
+      findings.push({
+        issueCode: `TS-${diagnosticCode}-${lineNumber}`,
+        title: `TypeScript compiler error TS${diagnosticCode}`,
+        category: 'type_error',
+        severity,
+        filePath,
+        lineNumber,
+        errorMessage: message,
+        codeSnippet,
+        ruleId,
+        ...synth,
+      });
+    }
+  } catch (error) {
+    console.error(
+      '[DeployMind] TypeScript static analysis failed:',
+      error instanceof Error ? error.message : String(error)
+    );
+  }
+
+  return findings;
+}
 export async function analyzeProjectWorkspace(workspacePath: string): Promise<ProjectIntelligenceReport> {
   const { files, directories } = walkWorkspace(workspacePath);
   const langSet = new Set<string>();
@@ -209,7 +325,8 @@ export async function analyzeProjectWorkspace(workspacePath: string): Promise<Pr
   const dependencies: Array<{ name: string; version: string; source: string; dev: boolean }> = [];
   const referencedEnvVars = new Set<string>();
   const findings: DetectedFinding[] = [];
-
+// Run static TypeScript compiler diagnostics
+findings.push(...analyzeTypeScriptDiagnostics(workspacePath, files));
   // Detect languages from extensions
   for (const rel of files) {
     const ext = path.extname(rel).toLowerCase();

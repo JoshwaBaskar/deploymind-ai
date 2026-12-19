@@ -240,7 +240,7 @@ export function verifyBearerToken(token: string): AuthUser | null {
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`
     )
-    .get(tokenHash) as (AuthUser & { expires_at: string }) | undefined;
+    .get(tokenHash) as unknown as (AuthUser & { expires_at: string }) | undefined;
 
   if (!row) return null;
 
