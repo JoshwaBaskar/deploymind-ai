@@ -37,13 +37,26 @@ const TEAM_ROLE_MAP: Record<string, ProjectAccessLevel> = {
 const SESSION_COOKIE_NAME = 'deploymind_session';
 const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 
+
 function getAllowedOrigins(): string[] {
-  return [
+  const configuredOrigins = [
     process.env.FRONTEND_URL,
-    'http://localhost:3000',
-    'http://localhost:5173',
-  ].filter((value): value is string => Boolean(value));
+    ...(process.env.DEPLOYMIND_ALLOWED_ORIGINS || '').split(','),
+  ];
+
+  return [
+    ...new Set(
+      [
+        ...configuredOrigins,
+        'http://localhost:3000',
+        'http://localhost:5173',
+      ]
+        .map((value) => value?.trim().replace(/\/+$/, ''))
+        .filter((value): value is string => Boolean(value))
+    ),
+  ];
 }
+
 
 export function getUserProjectAccess(
   projectId: number,
